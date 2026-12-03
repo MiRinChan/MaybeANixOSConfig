@@ -16,7 +16,7 @@
   windowsModern = {
     flavor = "dark";
     enable = true;
-    accent = "#6B69D6";
+    accent = "#FF529F";
     boot.plymouth.enable = false;
   };
 

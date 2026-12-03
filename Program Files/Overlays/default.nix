@@ -48,6 +48,10 @@
     });
 
     kdePackages = prev.kdePackages.overrideScope (_kdeFinal: kdePrev: {
+      dolphin = kdePrev.dolphin.overrideAttrs (old: {
+        patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/dolphin-status-bar.patch")];
+      });
+
       # Always build the wallpaper package on this machine. Do not download
       # its outputs from any configured binary cache.
       plasma-workspace-wallpapers = kdePrev.plasma-workspace-wallpapers.overrideAttrs (_: {

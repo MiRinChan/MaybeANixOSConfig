@@ -13,9 +13,10 @@
     config.allowUnfree = true;
   };
 
-  catppuccin = {
-    flavor = "mocha";
+  windowsModern = {
+    flavor = "dark";
     enable = true;
+    boot.plymouth.enable = false;
   };
 
   # https://nixos.wiki/wiki/FAQ/When_do_I_update_stateVersion

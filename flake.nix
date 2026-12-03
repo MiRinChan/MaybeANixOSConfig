@@ -17,7 +17,10 @@
 
     flatpak.url = "github:gmodena/nix-flatpak?ref=v0.4.1";
 
-    catppuccin.url = "github:catppuccin/nix/release-25.11";
+    windows-11-kde-theme = {
+      url = "github:YohakuSama/Windows-11-KDE-Theme";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
 
     sops-nix = {
       url = "github:Mic92/sops-nix";
@@ -71,7 +74,6 @@
 
   outputs = inputs @ {
     self,
-    catppuccin,
     flatpak,
     home-manager,
     lanzaboote,
@@ -114,7 +116,6 @@
         flatpak.nixosModules.nix-flatpak
         sops-nix.nixosModules.sops
         ./Windows/System32
-        catppuccin.nixosModules.catppuccin
         nur.modules.nixos.default
         lanzaboote.nixosModules.lanzaboote
       ];

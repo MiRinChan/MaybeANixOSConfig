@@ -1,0 +1,24 @@
+--- a/contents/ui/HiddenItemsView.qml
++++ b/contents/ui/HiddenItemsView.qml
+@@ -39,6 +39,8 @@
+
+     hoverEnabled: true
+     padding: 0
++    leftPadding: metrics.railWidth
++    rightPadding: metrics.railWidth
+     background: null
+     QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+     QQC2.ScrollBar.vertical: Lib.FluentScrollBar {
+--- a/contents/ui/js/trayMetrics.js
++++ b/contents/ui/js/trayMetrics.js
+@@ -284,8 +284,8 @@
+     const nominalPitch = Math.max(1, Math.round(innerWidth / columns));
+     const maximumRows = Math.max(1, Math.min(3, Math.floor(innerBudget / nominalPitch)));
+     const scrolls = rows > maximumRows || rows * nominalPitch > innerBudget;
+-    const railWidth = scrolls ? Math.min(scrollRailWidth, Math.max(0, innerWidth - columns)) : 0;
+-    const cellWidth = (innerWidth - railWidth) / columns;
++    const railWidth = scrolls ? Math.min(scrollRailWidth, Math.max(0, Math.floor((innerWidth - columns) / 2))) : 0;
++    const cellWidth = (innerWidth - 2 * railWidth) / columns;
+     const cellHeight = Math.max(1, Math.round(cellWidth));
+     const contentHeight = Math.min(innerBudget, Math.max(1, Math.min(Math.max(1, rows), maximumRows) * cellHeight));
+     return {inset, rows, maximumRows, scrolls, railWidth, cellWidth, cellHeight,

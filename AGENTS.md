@@ -64,7 +64,8 @@ nix build .#<package> --no-link
 | `Program Files/Overlays/` | Public overlays (`additions`, `llm-agents`, `modifications`, `master-packages`, `unstable-packages`, `stable-packages`, `d209-packages`, `cached-librewolf`) |
 | `ProgramData/SOPS/` | Encrypted SOPS secret documents (`system.json` for host root secrets, `mirin.yaml` for user secrets); never plaintext or empty placeholders |
 | `Windows/System32/default.nix` | NixOS system module aggregation only |
-| `Windows/System32/configuration.nix` | System overlays, Catppuccin Mocha, and `system.stateVersion` (`24.05`) |
+| `Windows/System32/configuration.nix` | System overlays, Windows 11 KDE theme, and `system.stateVersion` (`24.05`) |
+| `Windows/System32/windows-modern.nix` | Declarative `windowsModern` switch for `Windows-11-KDE-Theme` and Plasma session sync |
 | `Windows/System32/boot.nix` | `linux_xanmod_latest` kernel, Lanzaboote Secure Boot (`/var/lib/sbctl`), EFI, Plymouth, `v4l2loopback`, and kernel parameters |
 | `Windows/System32/networking.nix` | Hostname `rins`, NetworkManager, non-flushing `nftables`, firewall ports, `virbr0` trust, `throne-tun` RPF rule, and disabled `wait-online` |
 | `Windows/System32/nix.nix` | Nix daemon resource caps, `max-jobs = 1` / `cores = 8`, `ccache`, pinned registries/`nixPath`, substituters, and store optimisation |

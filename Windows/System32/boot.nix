@@ -58,7 +58,11 @@
     #kernelPackages = pkgs.linuxPackages_xanmod_stable;
     #kernelPackages = pkgs.linuxKernel.packages.linux_zen;
 
-    plymouth.enable = true;
+    plymouth = {
+      enable = true;
+      theme = "catppuccin-mocha";
+      themePackages = [(pkgs.catppuccin-plymouth.override {variant = "mocha";})];
+    };
 
     supportedFilesystems = ["ntfs"];
   };

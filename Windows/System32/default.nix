@@ -1,6 +1,7 @@
 {repoRoot, ...}: {
   imports = [
     ./configuration.nix
+    ./windows-modern.nix
     ./boot.nix
     ./memory.nix
     ./networking.nix

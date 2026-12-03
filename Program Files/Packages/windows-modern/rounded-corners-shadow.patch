@@ -1,0 +1,515 @@
+--- a/cornerseffect.cpp
++++ b/cornerseffect.cpp
+@@ -65,6 +65,8 @@
+ constexpr float kPlasmaTooltipRadiusDip = 4.0f;
+ constexpr float kBorderThicknessDip = 1.0f;
+ constexpr float kShadowSpreadDip = 12.0f;
++// Klassy Large uses a 24 DIP standard deviation and a 12 DIP downward offset.
++constexpr double kDecoratedShadowPaddingDip = 86.0;
+ constexpr float kFramelessShadowOffsetYDip = 2.0f;
+ constexpr float kActiveShadowPeakAlpha = 0.28f;
+ constexpr float kInactiveShadowPeakAlpha = 0.16f;
+@@ -1628,9 +1630,9 @@
+     return QVector4D(baseRadius, baseRadius, baseRadius, baseRadius);
+ }
+
+-bool WindowsModernCornersEffect::needsFramelessAnalyticalShadow(const KWin::EffectWindow *w) const
+-{
+-    if (!w || w->hasDecoration() || w->isFullScreen()) {
++bool WindowsModernCornersEffect::needsAnalyticalShadow(const KWin::EffectWindow *w) const
++{
++    if (!w || w->isFullScreen()) {
+         return false;
+     }
+     if (const KWin::Window *kw = w->window()) {
+@@ -1648,9 +1650,13 @@
+     return !hasExteriorMargin;
+ }
+
+-KWin::RectF WindowsModernCornersEffect::framelessShadowLogicalRect(const KWin::EffectWindow *w) const
++KWin::RectF WindowsModernCornersEffect::analyticalShadowLogicalRect(const KWin::EffectWindow *w) const
+ {
+     const KWin::RectF fg = w->frameGeometry();
++    if (w->hasDecoration()) {
++        const double pad = kDecoratedShadowPaddingDip;
++        return fg.adjusted(-pad, -pad, pad, pad);
++    }
+     const double pad = double(kShadowSpreadDip) + 2.0;
+     const double offY = double(kFramelessShadowOffsetYDip);
+     return fg.adjusted(-pad, -(pad - offY), pad, pad + offY);
+@@ -1719,15 +1725,15 @@
+         }
+     }
+
+-    const bool wasFramelessShadow = state.hasFramelessShadow;
+-    const bool wantFramelessShadow = wantRedirect && hasCorners && needsFramelessAnalyticalShadow(w);
+-    if (wasFramelessShadow && !wantFramelessShadow && KWin::effects && !state.lastShadowRepaintRect.isEmpty()) {
++    const bool hadAnalyticalShadow = state.hasAnalyticalShadow;
++    const bool wantAnalyticalShadow = wantRedirect && hasCorners && needsAnalyticalShadow(w);
++    if (hadAnalyticalShadow && !wantAnalyticalShadow && KWin::effects && !state.lastShadowRepaintRect.isEmpty()) {
+         KWin::effects->addRepaint(state.lastShadowRepaintRect);
+         state.lastShadowRepaintRect = KWin::RectF();
+     }
+-    state.hasFramelessShadow = wantFramelessShadow;
+-
+-    const bool wantForceBlur = wantFramelessShadow && m_transparencyEnabled && m_blurEnabled;
++    state.hasAnalyticalShadow = wantAnalyticalShadow;
++
++    const bool wantForceBlur = wantAnalyticalShadow && !w->hasDecoration() && m_transparencyEnabled && m_blurEnabled;
+     if (wantForceBlur) {
+         w->setData(KWin::WindowForceBlurRole, QVariant(true));
+         state.forceBlurOverridden = true;
+@@ -1736,8 +1742,9 @@
+         state.forceBlurOverridden = false;
+     }
+
+-    if (!wasFramelessShadow && wantFramelessShadow && KWin::effects) {
+-        KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++    if (!hadAnalyticalShadow && wantAnalyticalShadow && KWin::effects) {
++        state.shadowNeedsRepaint = w->hasDecoration();
++        KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+     }
+ }
+
+@@ -1761,7 +1768,7 @@
+         }
+         it->radiusOverridden = false;
+     }
+-    if (it->hasFramelessShadow && KWin::effects && !it->lastShadowRepaintRect.isEmpty()) {
++    if (it->hasAnalyticalShadow && KWin::effects && !it->lastShadowRepaintRect.isEmpty()) {
+         KWin::effects->addRepaint(it->lastShadowRepaintRect);
+     }
+ }
+@@ -1784,14 +1791,14 @@
+     state.radiusDip = w->isTooltip() ? kKvantumTooltipRadiusDip : kNormalCornerRadiusDip;
+     // A Fcitx5 theme can include a shadow in its own surface buffer, which
+     // cannot be inferred from Window::shadow(). Never add a second one.
+-    const bool wantShadow = !isInputMethodPopup(w) && needsFramelessAnalyticalShadow(w);
++    const bool wantShadow = !isInputMethodPopup(w) && needsAnalyticalShadow(w);
+     if (wasAnalyticalShadow && !wantShadow && KWin::effects && !state.lastShadowRepaintRect.isEmpty()) {
+         KWin::effects->addRepaint(state.lastShadowRepaintRect);
+         state.lastShadowRepaintRect = KWin::RectF();
+     }
+     state.hasAnalyticalShadow = wantShadow;
+     if (!wasAnalyticalShadow && wantShadow && KWin::effects) {
+-        KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++        KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+     }
+
+     if (KWin::Window *kw = w->window()) {
+@@ -1876,16 +1883,24 @@
+         };
+
+         QList<QMetaObject::Connection> conns;
+-        conns.reserve(14);
++        conns.reserve(15);
+         auto onGeom = [this, guardedW, isLive]() {
+             if (isLive()) {
+                 handleWindowGeometryChanged(guardedW.data());
+             }
+         };
+-        auto onModalOrMin = [this, isLive]() {
+-            if (isLive()) {
+-                refreshModalSmokeStates();
+-            }
++        auto onVisibilityChanged = [this, guardedW, isLive]() {
++            if (!isLive()) {
++                return;
++            }
++            KWin::EffectWindow *window = guardedW.data();
++            handleWindowGeometryChanged(window);
++            auto it = m_windows.find(window);
++            if (it != m_windows.end() && it->hasAnalyticalShadow && window->hasDecoration()) {
++                it->shadowNeedsRepaint = true;
++                KWin::effects->addRepaint(analyticalShadowLogicalRect(window));
++            }
++            refreshModalSmokeStates();
+         };
+
+         conns.append(connect(w, &KWin::EffectWindow::windowFullScreenChanged, this, onGeom));
+@@ -1897,10 +1912,13 @@
+         conns.append(connect(w, &KWin::EffectWindow::windowDecorationChanged, this, onGeom));
+         conns.append(connect(w, &KWin::EffectWindow::windowFinishUserMovedResized, this, onGeom));
+         conns.append(connect(w, &KWin::EffectWindow::windowStartUserMovedResized, this, onGeom));
+-        conns.append(connect(w, &KWin::EffectWindow::windowModalityChanged, this,
+-                             [onModalOrMin](KWin::EffectWindow *) { onModalOrMin(); }));
+-        conns.append(connect(w, &KWin::EffectWindow::minimizedChanged, this,
+-                             [onModalOrMin](KWin::EffectWindow *) { onModalOrMin(); }));
++        conns.append(connect(w, &KWin::EffectWindow::windowModalityChanged, this, [this, isLive]() {
++            if (isLive()) {
++                refreshModalSmokeStates();
++            }
++        }));
++        conns.append(connect(w, &KWin::EffectWindow::minimizedChanged, this, onVisibilityChanged));
++        conns.append(connect(w, &KWin::EffectWindow::windowHiddenChanged, this, onVisibilityChanged));
+         conns.append(connect(w, &QObject::destroyed, this, [this, w]() {
+             disconnectWindowSignals(w);
+         }));
+@@ -1925,7 +1943,7 @@
+                                          applyPopupForceBlurRole(ew);
+                                          ew->addRepaintFull();
+                                          if (m_popups.contains(ew) && KWin::effects) {
+-                                             KWin::effects->addRepaint(framelessShadowLogicalRect(ew));
++                                             KWin::effects->addRepaint(analyticalShadowLogicalRect(ew));
+                                          }
+                                      }
+                                  }));
+@@ -1963,7 +1981,7 @@
+                     if (!pit->lastShadowRepaintRect.isEmpty()) {
+                         KWin::effects->addRepaint(pit->lastShadowRepaintRect);
+                     }
+-                    KWin::effects->addRepaint(framelessShadowLogicalRect(oldW));
++                    KWin::effects->addRepaint(analyticalShadowLogicalRect(oldW));
+                 }
+             }
+         }
+@@ -1989,8 +2007,8 @@
+             w->setData(KWin::WindowForceBlurRole, QVariant());
+             it->forceBlurOverridden = false;
+         }
+-        if (it->hasFramelessShadow && KWin::effects) {
+-            const KWin::RectF curShadow = framelessShadowLogicalRect(w);
++        if (it->hasAnalyticalShadow && KWin::effects) {
++            const KWin::RectF curShadow = analyticalShadowLogicalRect(w);
+             if (!it->lastShadowRepaintRect.isEmpty()) {
+                 KWin::effects->addRepaint(it->lastShadowRepaintRect);
+             }
+@@ -2004,7 +2022,7 @@
+             w->setData(KWin::WindowForceBlurRole, QVariant());
+         }
+         if (pit->hasAnalyticalShadow && KWin::effects) {
+-            const KWin::RectF curShadow = framelessShadowLogicalRect(w);
++            const KWin::RectF curShadow = analyticalShadowLogicalRect(w);
+             if (!pit->lastShadowRepaintRect.isEmpty()) {
+                 KWin::effects->addRepaint(pit->lastShadowRepaintRect);
+             }
+@@ -2032,7 +2050,7 @@
+     }
+     auto it = m_windows.find(w);
+     if (it != m_windows.end()) {
+-        if (it->hasFramelessShadow && KWin::effects && !it->lastShadowRepaintRect.isEmpty()) {
++        if (it->hasAnalyticalShadow && KWin::effects && !it->lastShadowRepaintRect.isEmpty()) {
+             KWin::effects->addRepaint(it->lastShadowRepaintRect);
+         }
+         m_windows.erase(it);
+@@ -2059,8 +2077,8 @@
+         const float wanted = (w == active) ? 1.0f : 0.0f;
+         if (std::abs(it->targetActiveWeight - wanted) > 0.01f) {
+             syncWindowState(w, false);
+-            if (it->hasFramelessShadow && KWin::effects) {
+-                KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++            if (it->hasAnalyticalShadow && KWin::effects) {
++                KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+             } else {
+                 w->addRepaintFull();
+             }
+@@ -2076,7 +2094,7 @@
+     const auto prevIt = m_windows.constFind(w);
+     const auto prevPop = m_popups.constFind(w);
+     KWin::RectF prevShadowRect;
+-    if (prevIt != m_windows.constEnd() && prevIt->hasFramelessShadow) {
++    if (prevIt != m_windows.constEnd() && prevIt->hasAnalyticalShadow) {
+         prevShadowRect = prevIt->lastShadowRepaintRect;
+     } else if (prevPop != m_popups.constEnd() && prevPop->hasAnalyticalShadow) {
+         prevShadowRect = prevPop->lastShadowRepaintRect;
+@@ -2092,8 +2110,8 @@
+
+     const auto nextIt = m_windows.constFind(w);
+     if (nextIt != m_windows.constEnd()) {
+-        if (nextIt->hasFramelessShadow && KWin::effects) {
+-            const KWin::RectF curShadow = framelessShadowLogicalRect(w);
++        if (nextIt->hasAnalyticalShadow && KWin::effects) {
++            const KWin::RectF curShadow = analyticalShadowLogicalRect(w);
+             if (curShadow != prevShadowRect) {
+                 KWin::effects->addRepaint(curShadow);
+             }
+@@ -2104,7 +2122,7 @@
+     }
+     const auto nextPop = m_popups.constFind(w);
+     if (nextPop != m_popups.constEnd() && nextPop->hasAnalyticalShadow && KWin::effects) {
+-        const KWin::RectF curShadow = framelessShadowLogicalRect(w);
++        const KWin::RectF curShadow = analyticalShadowLogicalRect(w);
+         if (curShadow != prevShadowRect) {
+             KWin::effects->addRepaint(curShadow);
+         }
+@@ -2152,13 +2170,13 @@
+             continue;
+         }
+         if (w->isDeleted()) {
+-            if (it->redirected && it->hasFramelessShadow && !radiiAllZero(it->currentRadiiDip)) {
+-                const KWin::RectF shadowRect = framelessShadowLogicalRect(w);
++            if (it->redirected && it->hasAnalyticalShadow && !radiiAllZero(it->currentRadiiDip)) {
++                const KWin::RectF shadowRect = analyticalShadowLogicalRect(w);
+                 it->lastShadowRepaintRect = shadowRect;
+                 // KWin's FadeEffect schedules per-frame close repaints via WindowItem::m_repaints
+                 // (expandedGeometry == frameGeometry for shadowless windows), which is not in
+                 // ScreenPrePaintData::paint yet; unconditionally include shadowRect while closing
+-                // so the outer 14 DIP shadow ring fades in lockstep without freezing on screen.
++                // so the full shadow ring fades in lockstep.
+                 data.paint += KWin::Region(shadowRect.toAlignedRect());
+             }
+             continue;
+@@ -2195,16 +2213,16 @@
+                 || std::abs(it->currentSmokeWeight - it->targetSmokeWeight) > 0.01f;
+             if (stillAnimating) {
+                 anyAnimating = true;
+-                if (it->hasFramelessShadow && KWin::effects) {
+-                    KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++                if (it->hasAnalyticalShadow && KWin::effects) {
++                    KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+                 } else {
+                     w->addRepaintFull();
+                 }
+             }
+         }
+
+-        if (it->redirected && it->hasFramelessShadow && !radiiAllZero(it->currentRadiiDip)) {
+-            const KWin::RectF shadowRect = framelessShadowLogicalRect(w);
++        if (it->redirected && it->hasAnalyticalShadow && !radiiAllZero(it->currentRadiiDip)) {
++            const KWin::RectF shadowRect = analyticalShadowLogicalRect(w);
+             it->lastShadowRepaintRect = shadowRect;
+             if (w->opacity() < 0.999 || it->lastPaintedOpacity < 0.999f) {
+                 data.paint += KWin::Region(shadowRect.toAlignedRect());
+@@ -2226,7 +2244,7 @@
+         if (pit->supersededByNewMenu) {
+             if (pit->lastPaintedOpacity > 0.0f) {
+                 const KWin::RectF wipeRect = pit->hasAnalyticalShadow
+-                    ? framelessShadowLogicalRect(w)
++                    ? analyticalShadowLogicalRect(w)
+                     : w->frameGeometry();
+                 data.paint += KWin::Region(wipeRect.toAlignedRect());
+                 pit->lastPaintedOpacity = 0.0f;
+@@ -2236,7 +2254,7 @@
+         if (!pit->hasAnalyticalShadow) {
+             continue;
+         }
+-        const KWin::RectF shadowRect = framelessShadowLogicalRect(w);
++        const KWin::RectF shadowRect = analyticalShadowLogicalRect(w);
+         pit->lastShadowRepaintRect = shadowRect;
+         if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
+             data.paint += KWin::Region(shadowRect.toAlignedRect());
+@@ -2257,12 +2275,12 @@
+     }
+     for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
+         KWin::EffectWindow *w = it.key();
+-        if (!w || !w->isVisible() || !it->redirected || !it->hasFramelessShadow
++        if (!w || !w->isVisible() || !it->redirected || !it->hasAnalyticalShadow
+             || radiiAllZero(it->currentRadiiDip)) {
+             continue;
+         }
+         if (w->isDeleted() || w->opacity() < 0.999 || it->lastPaintedOpacity < 0.999f) {
+-            KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++            KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+         }
+     }
+     for (auto pit = m_popups.constBegin(); pit != m_popups.constEnd(); ++pit) {
+@@ -2271,7 +2289,7 @@
+             continue;
+         }
+         if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
+-            KWin::effects->addRepaint(framelessShadowLogicalRect(w));
++            KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
+         }
+     }
+ }
+@@ -2289,7 +2307,7 @@
+     auto it = m_windows.constFind(w);
+     if (it != m_windows.constEnd() && it->redirected && !radiiAllZero(it->currentRadiiDip)) {
+         data.setTranslucent();
+-        if (it->hasFramelessShadow) {
++        if (it->hasAnalyticalShadow) {
+             data.setTransformed();
+         }
+     } else {
+@@ -2960,9 +2978,16 @@
+         + (kActiveShadowPeakAlpha - kInactiveShadowPeakAlpha) * activeT;
+     const float shadowSpreadPx = float(kShadowSpreadDip * scale);
+
+-    if (it->hasFramelessShadow && !radiiAllZero(radiusPx)) {
+-        const double padPx = (double(kShadowSpreadDip) + 2.0) * scale;
+-        const double offYPx = double(kFramelessShadowOffsetYDip) * scale;
++    if (it->hasAnalyticalShadow && !radiiAllZero(radiusPx)) {
++        // The first frame can contain damage only inside the window.
++        // Queue the full shadow after the window starts painting.
++        if (it->shadowNeedsRepaint && effOpacity > 0.01f) {
++            it->shadowNeedsRepaint = false;
++            KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
++        }
++        const bool decorated = w->hasDecoration();
++        const double padPx = (decorated ? kDecoratedShadowPaddingDip : double(kShadowSpreadDip) + 2.0) * scale;
++        const double offYPx = decorated ? 0.0 : double(kFramelessShadowOffsetYDip) * scale;
+         const QRectF quadLocalScaled(-padPx,
+                                      -(padPx - offYPx),
+                                      double(frameW) + 2.0 * padPx,
+@@ -2980,7 +3005,8 @@
+             0.5f * frameW,
+             0.5f * frameH);
+         su.cornerRadiusPx = radiusPx;
+-        su.shadowParams = QVector3D(shadowSpreadPx, shadowPeak, float(offYPx));
++        su.shadowParams = QVector3D(shadowSpreadPx, decorated ? 1.0f : shadowPeak, float(offYPx));
++        su.decoratedScale = decorated ? float(scale) : 0.0f;
+         su.windowOpacity = float(w->opacity() * data.opacity());
+
+         m_shaders->drawFramelessShadow(quadLocalScaled, su, renderTarget.colorDescription(), scissorRegion, clip);
+@@ -2993,12 +3019,8 @@
+     wu.borderThicknessPx = radiiAllZero(radiusPx) ? 0.0f : float(std::max(1.0, double(kBorderThicknessDip) * scale));
+     wu.shadowSpreadPx = shadowSpreadPx;
+     wu.shadowPeakAlpha = shadowPeak;
+-    if (w->hasDecoration()) {
+-        wu.shadowMode = 1.0f;
+-    } else if (!it->hasFramelessShadow) {
+-        wu.shadowMode = 2.0f;
+-    } else {
+-        wu.shadowMode = 0.0f;
++    if (!it->hasAnalyticalShadow) {
++        wu.shadowMode = w->hasDecoration() ? 1.0f : 2.0f;
+     }
+     wu.smokeAlpha = smokeT * kSmokeDimPeakAlpha;
+
+--- a/cornerseffect.h
++++ b/cornerseffect.h
+@@ -54,7 +54,8 @@
+     bool redirected = false;
+     bool radiusOverridden = false;
+     bool forceBlurOverridden = false;
+-    bool hasFramelessShadow = false;
++    bool hasAnalyticalShadow = false;
++    bool shadowNeedsRepaint = false;
+     bool initialized = false;
+     KWin::BorderRadius savedBorderRadius;
+     KWin::RectF lastShadowRepaintRect;
+@@ -141,8 +142,8 @@
+     void applyPopupForceBlurRole(KWin::EffectWindow *w) const;
+
+     QVector4D computeTargetRadiiDip(const KWin::EffectWindow *w) const;
+-    bool needsFramelessAnalyticalShadow(const KWin::EffectWindow *w) const;
+-    KWin::RectF framelessShadowLogicalRect(const KWin::EffectWindow *w) const;
++    bool needsAnalyticalShadow(const KWin::EffectWindow *w) const;
++    KWin::RectF analyticalShadowLogicalRect(const KWin::EffectWindow *w) const;
+
+     void syncWindowState(KWin::EffectWindow *w, bool immediate = false);
+     void releaseWindowState(KWin::EffectWindow *w);
+--- a/cornersshader.cpp
++++ b/cornersshader.cpp
+@@ -45,23 +45,6 @@
+ in vec2 position0;
+
+ out vec4 fragColor;
+-
+-bool inRoundedQuadrant(vec2 rel, vec2 halfExtents, vec4 radius)
+-{
+-    bool topLeft = (radius.x > 0.5)
+-        && (rel.x < -halfExtents.x + radius.x)
+-        && (rel.y < -halfExtents.y + radius.x);
+-    bool topRight = (radius.y > 0.5)
+-        && (rel.x > halfExtents.x - radius.y)
+-        && (rel.y < -halfExtents.y + radius.y);
+-    bool bottomLeft = (radius.z > 0.5)
+-        && (rel.x < -halfExtents.x + radius.z)
+-        && (rel.y > halfExtents.y - radius.z);
+-    bool bottomRight = (radius.w > 0.5)
+-        && (rel.x > halfExtents.x - radius.w)
+-        && (rel.y > halfExtents.y - radius.w);
+-    return topLeft || topRight || bottomLeft || bottomRight;
+-}
+
+ // Exact two-segment piecewise-linear falloff matching window-frames.py's Aurorae
+ // <linearGradient> (t=0 -> 1.0, t=0.45 -> 0.30, t=1.0 -> 0.0).
+@@ -118,13 +101,12 @@
+             || position0.x > u_frameSize.x
+             || position0.y > u_frameSize.y;
+         if (u_shadowParams.z > 0.5 && u_shadowParams.z < 1.5) {
+-            if (inRoundedQuadrant(rel, halfExtents, u_radius)) {
+-                float t = clamp(max(d, 0.0) / max(u_shadowParams.x, 1.0), 0.0, 1.0);
+-                float sAlpha = u_shadowParams.y * auroraeShadowFalloff(t);
+-                shadowNits = vec4(0.0, 0.0, 0.0, sAlpha);
+-            } else if (outsideFrame) {
+-                shadowNits = texNits;
+-            }
++            // The Aurorae texture can carry a resampled border pixel past
++            // the snapped frame at fractional scales. Use the same shadow
++            // falloff along the straight edges as at the rounded corners.
++            float t = clamp(max(d, 0.0) / max(u_shadowParams.x, 1.0), 0.0, 1.0);
++            float sAlpha = u_shadowParams.y * auroraeShadowFalloff(t);
++            shadowNits = vec4(0.0, 0.0, 0.0, sAlpha);
+         } else if (u_shadowParams.z >= 1.5) {
+             if (outsideFrame || texNits.a < 0.75) {
+                 shadowNits = texNits;
+@@ -164,6 +146,7 @@
+ uniform vec4 u_shadowFrameBox;
+ uniform vec4 u_shadowRadius;
+ uniform vec3 u_shadowParams;
++uniform float u_decoratedScale;
+
+ in vec2 position0;
+ out vec4 fragColor;
+@@ -174,6 +157,14 @@
+         return mix(1.0, 0.30, t / 0.45);
+     }
+     return mix(0.30, 0.0, (t - 0.45) / 0.55);
++}
++
++// Approximate the Gaussian falloff of a blurred opaque straight edge.
++float gaussianEdge(float distanceToEdge, float sigma)
++{
++    float x = abs(distanceToEdge) / sigma;
++    float tail = 0.5 * exp(-0.717 * x - 0.416 * x * x);
++    return distanceToEdge < 0.0 ? 1.0 - tail : tail;
+ }
+
+ void main(void)
+@@ -193,7 +184,19 @@
+     vec2 shadowCenter = center + vec2(0.0, u_shadowParams.z);
+     float dShadow = sdfRoundedBox(position0, shadowCenter, halfExtents, u_shadowRadius);
+     float t = clamp(max(dShadow, 0.0) / max(u_shadowParams.x, 1.0), 0.0, 1.0);
+-    float alpha = u_shadowParams.y * auroraeShadowFalloff(t) * outsideMask;
++    float alpha;
++    if (u_decoratedScale > 0.0) {
++        // Klassy Large combines 48 and 24 DIP blur radii at 0.8 and 0.2 opacity.
++        float scale = u_decoratedScale;
++        float broad = sdfRoundedBox(position0, center + vec2(0.0, 12.0 * scale), halfExtents, u_shadowRadius);
++        float nearDistance = sdfRoundedBox(position0, center + vec2(0.0, 6.0 * scale), halfExtents, u_shadowRadius);
++        float broadAlpha = 0.8 * gaussianEdge(broad, 24.0 * scale);
++        float nearAlpha = 0.2 * gaussianEdge(nearDistance, 12.0 * scale);
++        alpha = broadAlpha + nearAlpha * (1.0 - broadAlpha);
++    } else {
++        alpha = u_shadowParams.y * auroraeShadowFalloff(t);
++    }
++    alpha *= outsideMask;
+
+     vec4 result = vec4(0.0, 0.0, 0.0, alpha) * modulation;
+     result = encodingToNits(result, sourceNamedTransferFunction, sourceTransferFunctionParams.x, sourceTransferFunctionParams.y);
+@@ -336,6 +339,7 @@
+         m_shadowLocFrameBox = m_shadowShader->uniformLocation("u_shadowFrameBox");
+         m_shadowLocRadius = m_shadowShader->uniformLocation("u_shadowRadius");
+         m_shadowLocParams = m_shadowShader->uniformLocation("u_shadowParams");
++        m_shadowLocDecoratedScale = m_shadowShader->uniformLocation("u_decoratedScale");
+     }
+
+     m_acrylicShader = mgr->generateCustomShader(
+@@ -444,6 +448,7 @@
+     m_shadowShader->setUniform(m_shadowLocFrameBox, u.frameCenterAndHalfExtentsPx);
+     m_shadowShader->setUniform(m_shadowLocRadius, u.cornerRadiusPx);
+     m_shadowShader->setUniform(m_shadowLocParams, u.shadowParams);
++    m_shadowShader->setUniform(m_shadowLocDecoratedScale, u.decoratedScale);
+
+     vbo->reset();
+     vbo->setVertices(verts);
+--- a/cornersshader.h
++++ b/cornersshader.h
+@@ -45,6 +45,7 @@
+     QVector4D frameCenterAndHalfExtentsPx; // (cx, cy, halfW, halfH) in scaled render space
+     QVector4D cornerRadiusPx;              // (topLeft, topRight, bottomLeft, bottomRight)
+     QVector3D shadowParams;                // (spreadPx, peakAlpha, offsetYPx)
++    float decoratedScale = 0.0f;
+     float windowOpacity = 1.0f;
+ };
+
+@@ -101,6 +102,7 @@
+     int m_shadowLocFrameBox = -1;
+     int m_shadowLocRadius = -1;
+     int m_shadowLocParams = -1;
++    int m_shadowLocDecoratedScale = -1;
+
+     int m_acrylicLocBox = -1;
+     int m_acrylicLocRadius = -1;

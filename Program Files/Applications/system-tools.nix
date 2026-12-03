@@ -4,7 +4,6 @@
     screen # Screen
     kdePackages.ksvg # Require by SDDM
     alejandra # Code formater
-    catppuccin # Prettier system color
     plymouth # Prettier startup
     eza # Prettier ls
     kdePackages.kgpg # kGpg

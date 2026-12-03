@@ -32,6 +32,15 @@ in {
   programs.gram = {
     enable = true;
     # Keep ~/.config/gram/settings.jsonc unmanaged so settings remain editable in Gram UI.
+    # Gram refuses its own downloads. These names are what its adapters look up on PATH.
+    extraPackages = with pkgs; [
+      nil
+      vscode-json-languageserver
+      package-version-server
+      superhtml
+      tailwindcss-language-server
+      yaml-language-server
+    ];
     extensionPackages = [
       githubTheme
       materialIconTheme

@@ -1,60 +1,6 @@
 --- a/contents/ui/Task.qml
 +++ b/contents/ui/Task.qml
-@@ -566,7 +566,7 @@
-         target: task
-         property: "iconAnimScale"
-         to: 0.86
--        duration: 80
-+        duration: 190
-         easing.type: Easing.BezierSpline
-         easing.bezierCurve: [0.16, 0.53, 0.35, 1.0, 1.0, 1.0]
-         onFinished: {
-@@ -583,7 +583,7 @@
-             target: task
-             property: "iconAnimScale"
-             to: 1.025
--            duration: 130
-+            duration: 310
-             easing.type: Easing.BezierSpline
-             easing.bezierCurve: [0.24, 0.42, 0.32, 1.0, 1.0, 1.0]
-         }
-@@ -591,7 +591,7 @@
-             target: task
-             property: "iconAnimScale"
-             to: 1.0
--            duration: 135
-+            duration: 325
-             easing.type: Easing.BezierSpline
-             easing.bezierCurve: [0.35, 0.52, 0.52, 0.99, 1.0, 1.0]
-         }
-@@ -602,7 +602,7 @@
-         target: task
-         property: "iconAnimScale"
-         to: 1.0
--        duration: 120
-+        duration: 285
-         easing.type: Easing.OutCubic
-     }
-
-@@ -613,14 +613,15 @@
-             target: task
-             property: "iconOffsetY"
-             to: -1.5
--            duration: 95
-+            duration: 240
-             easing.type: Easing.OutQuad
-         }
-+        PauseAnimation { duration: 10 }
-         NumberAnimation {
-             target: task
-             property: "iconOffsetY"
-             to: 0.0
--            duration: 175
-+            duration: 440
-             easing.type: Easing.OutBack
-         }
-     }
-@@ -633,32 +634,63 @@
+@@ -633,32 +633,63 @@
          && Boolean(task.model?.IsGroupParent) && task.childCount > 1
          && (Boolean(task.model?.IsActive) || frame.isHovered)
 
@@ -142,12 +88,3 @@
      }
 
      KSvg.FrameSvgItem {
-@@ -891,7 +923,7 @@
-                 ? ControlMetrics.taskbarIconPressedOpacity(task.darkTaskbar) : 1.0
-             Behavior on opacity {
-                 enabled: Kirigami.Units.shortDuration > 0
--                NumberAnimation { duration: 80; easing.type: Easing.OutCubic }
-+                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
-             }
-             transform: Translate {
-                 y: task.tasksRoot.vertical ? 0 : task.iconOffsetY

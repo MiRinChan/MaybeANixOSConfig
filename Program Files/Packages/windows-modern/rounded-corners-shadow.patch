@@ -1,6 +1,15 @@
 --- a/cornerseffect.cpp
 +++ b/cornerseffect.cpp
-@@ -65,6 +65,8 @@
+@@ -11,6 +11,8 @@
+ #include <epoxy/gl.h>
+
+ #include "cornerseffect.h"
++
++#include <scene/windowitem.h>
+
+ #include <core/output.h>
+ #include <core/pixelgrid.h>
+@@ -65,6 +67,8 @@
  constexpr float kPlasmaTooltipRadiusDip = 4.0f;
  constexpr float kBorderThicknessDip = 1.0f;
  constexpr float kShadowSpreadDip = 12.0f;
@@ -9,7 +18,7 @@
  constexpr float kFramelessShadowOffsetYDip = 2.0f;
  constexpr float kActiveShadowPeakAlpha = 0.28f;
  constexpr float kInactiveShadowPeakAlpha = 0.16f;
-@@ -1628,9 +1630,9 @@
+@@ -1628,15 +1632,20 @@
      return QVector4D(baseRadius, baseRadius, baseRadius, baseRadius);
  }
 
@@ -22,7 +31,18 @@
          return false;
      }
      if (const KWin::Window *kw = w->window()) {
-@@ -1648,9 +1650,13 @@
+         if (kw->shadow() != nullptr) {
+             return false;
+         }
++    }
++    // Decorated windows have no client-side frame. The effect's own item
++    // expands their geometry, so it must not count as an existing shadow.
++    if (w->hasDecoration()) {
++        return w->windowItem() != nullptr;
+     }
+     const KWin::RectF fg = w->frameGeometry();
+     const KWin::RectF eg = w->expandedGeometry();
+@@ -1648,9 +1657,13 @@
      return !hasExteriorMargin;
  }
 
@@ -37,7 +57,7 @@
      const double pad = double(kShadowSpreadDip) + 2.0;
      const double offY = double(kFramelessShadowOffsetYDip);
      return fg.adjusted(-pad, -(pad - offY), pad, pad + offY);
-@@ -1719,15 +1725,15 @@
+@@ -1719,15 +1732,29 @@
          }
      }
 
@@ -54,12 +74,26 @@
 -
 -    const bool wantForceBlur = wantFramelessShadow && m_transparencyEnabled && m_blurEnabled;
 +    state.hasAnalyticalShadow = wantAnalyticalShadow;
++
++    if (wantAnalyticalShadow && w->hasDecoration()) {
++        // Include the effect's shadow in KWin's damage and offscreen buffers
++        // (including Glide), while the shader remains responsible for drawing it.
++        if (!state.shadowBounds) {
++            state.shadowBounds = new KWin::Item(w->windowItem());
++            state.shadowBounds->setParent(w->windowItem());
++        }
++        const KWin::RectF frame = w->frameGeometry();
++        state.shadowBounds->setGeometry(analyticalShadowLogicalRect(w)
++            .translated(-frame.x(), -frame.y()));
++    } else {
++        delete state.shadowBounds.data();
++    }
 +    // The analytical shadow marks the window as transformed during painting.
 +    const bool wantForceBlur = wantAnalyticalShadow && m_transparencyEnabled && m_blurEnabled && (!w->hasDecoration() || w->decorationHasAlpha());
      if (wantForceBlur) {
          w->setData(KWin::WindowForceBlurRole, QVariant(true));
          state.forceBlurOverridden = true;
-@@ -1736,8 +1742,9 @@
+@@ -1736,8 +1763,9 @@
          state.forceBlurOverridden = false;
      }
 
@@ -71,7 +105,15 @@
      }
  }
 
-@@ -1761,7 +1768,7 @@
+@@ -1747,6 +1775,7 @@
+     if (it == m_windows.end()) {
+         return;
+     }
++    delete it->shadowBounds.data();
+     if (it->redirected && w) {
+         unredirect(w);
+         it->redirected = false;
+@@ -1761,7 +1790,7 @@
          }
          it->radiusOverridden = false;
      }
@@ -80,7 +122,7 @@
          KWin::effects->addRepaint(it->lastShadowRepaintRect);
      }
  }
-@@ -1784,14 +1791,14 @@
+@@ -1784,14 +1813,14 @@
      state.radiusDip = w->isTooltip() ? kKvantumTooltipRadiusDip : kNormalCornerRadiusDip;
      // A Fcitx5 theme can include a shadow in its own surface buffer, which
      // cannot be inferred from Window::shadow(). Never add a second one.
@@ -97,7 +139,7 @@
      }
 
      if (KWin::Window *kw = w->window()) {
-@@ -1876,16 +1883,24 @@
+@@ -1876,16 +1905,24 @@
          };
 
          QList<QMetaObject::Connection> conns;
@@ -127,7 +169,13 @@
          };
 
          conns.append(connect(w, &KWin::EffectWindow::windowFullScreenChanged, this, onGeom));
-@@ -1897,10 +1912,13 @@
+@@ -1893,14 +1930,18 @@
+                              [onGeom](KWin::EffectWindow *, bool, bool) { onGeom(); }));
+         conns.append(connect(w, &KWin::EffectWindow::windowFrameGeometryChanged, this,
+                              [onGeom](KWin::EffectWindow *, const KWin::RectF &) { onGeom(); }));
+-        conns.append(connect(w, &KWin::EffectWindow::windowExpandedGeometryChanged, this, onGeom));
++        conns.append(connect(w, &KWin::EffectWindow::windowExpandedGeometryChanged, this, onGeom,
++                             Qt::QueuedConnection));
          conns.append(connect(w, &KWin::EffectWindow::windowDecorationChanged, this, onGeom));
          conns.append(connect(w, &KWin::EffectWindow::windowFinishUserMovedResized, this, onGeom));
          conns.append(connect(w, &KWin::EffectWindow::windowStartUserMovedResized, this, onGeom));
@@ -145,7 +193,7 @@
          conns.append(connect(w, &QObject::destroyed, this, [this, w]() {
              disconnectWindowSignals(w);
          }));
-@@ -1925,7 +1943,7 @@
+@@ -1925,7 +1966,7 @@
                                           applyPopupForceBlurRole(ew);
                                           ew->addRepaintFull();
                                           if (m_popups.contains(ew) && KWin::effects) {
@@ -154,7 +202,7 @@
                                           }
                                       }
                                   }));
-@@ -1963,7 +1981,7 @@
+@@ -1963,7 +2004,7 @@
                      if (!pit->lastShadowRepaintRect.isEmpty()) {
                          KWin::effects->addRepaint(pit->lastShadowRepaintRect);
                      }
@@ -163,7 +211,7 @@
                  }
              }
          }
-@@ -1989,8 +2007,8 @@
+@@ -1989,8 +2030,8 @@
              w->setData(KWin::WindowForceBlurRole, QVariant());
              it->forceBlurOverridden = false;
          }
@@ -174,7 +222,7 @@
              if (!it->lastShadowRepaintRect.isEmpty()) {
                  KWin::effects->addRepaint(it->lastShadowRepaintRect);
              }
-@@ -2004,7 +2022,7 @@
+@@ -2004,7 +2045,7 @@
              w->setData(KWin::WindowForceBlurRole, QVariant());
          }
          if (pit->hasAnalyticalShadow && KWin::effects) {
@@ -183,7 +231,7 @@
              if (!pit->lastShadowRepaintRect.isEmpty()) {
                  KWin::effects->addRepaint(pit->lastShadowRepaintRect);
              }
-@@ -2032,7 +2050,7 @@
+@@ -2032,9 +2073,10 @@
      }
      auto it = m_windows.find(w);
      if (it != m_windows.end()) {
@@ -191,8 +239,11 @@
 +        if (it->hasAnalyticalShadow && KWin::effects && !it->lastShadowRepaintRect.isEmpty()) {
              KWin::effects->addRepaint(it->lastShadowRepaintRect);
          }
++        delete it->shadowBounds.data();
          m_windows.erase(it);
-@@ -2059,8 +2077,8 @@
+     }
+     auto pit = m_popups.find(w);
+@@ -2059,8 +2101,8 @@
          const float wanted = (w == active) ? 1.0f : 0.0f;
          if (std::abs(it->targetActiveWeight - wanted) > 0.01f) {
              syncWindowState(w, false);
@@ -203,7 +254,7 @@
              } else {
                  w->addRepaintFull();
              }
-@@ -2076,7 +2094,7 @@
+@@ -2076,7 +2118,7 @@
      const auto prevIt = m_windows.constFind(w);
      const auto prevPop = m_popups.constFind(w);
      KWin::RectF prevShadowRect;
@@ -212,7 +263,7 @@
          prevShadowRect = prevIt->lastShadowRepaintRect;
      } else if (prevPop != m_popups.constEnd() && prevPop->hasAnalyticalShadow) {
          prevShadowRect = prevPop->lastShadowRepaintRect;
-@@ -2092,8 +2110,8 @@
+@@ -2092,8 +2134,8 @@
 
      const auto nextIt = m_windows.constFind(w);
      if (nextIt != m_windows.constEnd()) {
@@ -223,7 +274,7 @@
              if (curShadow != prevShadowRect) {
                  KWin::effects->addRepaint(curShadow);
              }
-@@ -2104,7 +2122,7 @@
+@@ -2104,7 +2146,7 @@
      }
      const auto nextPop = m_popups.constFind(w);
      if (nextPop != m_popups.constEnd() && nextPop->hasAnalyticalShadow && KWin::effects) {
@@ -232,7 +283,7 @@
          if (curShadow != prevShadowRect) {
              KWin::effects->addRepaint(curShadow);
          }
-@@ -2152,13 +2170,13 @@
+@@ -2152,13 +2194,13 @@
              continue;
          }
          if (w->isDeleted()) {
@@ -249,7 +300,7 @@
                  data.paint += KWin::Region(shadowRect.toAlignedRect());
              }
              continue;
-@@ -2195,16 +2213,16 @@
+@@ -2195,16 +2237,16 @@
                  || std::abs(it->currentSmokeWeight - it->targetSmokeWeight) > 0.01f;
              if (stillAnimating) {
                  anyAnimating = true;
@@ -270,7 +321,7 @@
              it->lastShadowRepaintRect = shadowRect;
              if (w->opacity() < 0.999 || it->lastPaintedOpacity < 0.999f) {
                  data.paint += KWin::Region(shadowRect.toAlignedRect());
-@@ -2226,7 +2244,7 @@
+@@ -2226,7 +2268,7 @@
          if (pit->supersededByNewMenu) {
              if (pit->lastPaintedOpacity > 0.0f) {
                  const KWin::RectF wipeRect = pit->hasAnalyticalShadow
@@ -279,7 +330,7 @@
                      : w->frameGeometry();
                  data.paint += KWin::Region(wipeRect.toAlignedRect());
                  pit->lastPaintedOpacity = 0.0f;
-@@ -2236,7 +2254,7 @@
+@@ -2236,7 +2278,7 @@
          if (!pit->hasAnalyticalShadow) {
              continue;
          }
@@ -288,7 +339,7 @@
          pit->lastShadowRepaintRect = shadowRect;
          if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
              data.paint += KWin::Region(shadowRect.toAlignedRect());
-@@ -2257,12 +2275,12 @@
+@@ -2257,12 +2299,12 @@
      }
      for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
          KWin::EffectWindow *w = it.key();
@@ -303,7 +354,7 @@
          }
      }
      for (auto pit = m_popups.constBegin(); pit != m_popups.constEnd(); ++pit) {
-@@ -2271,7 +2289,7 @@
+@@ -2271,7 +2313,7 @@
              continue;
          }
          if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
@@ -312,7 +363,7 @@
          }
      }
  }
-@@ -2289,7 +2307,7 @@
+@@ -2289,7 +2331,7 @@
      auto it = m_windows.constFind(w);
      if (it != m_windows.constEnd() && it->redirected && !radiiAllZero(it->currentRadiiDip)) {
          data.setTranslucent();
@@ -321,7 +372,7 @@
              data.setTransformed();
          }
      } else {
-@@ -2960,9 +2978,16 @@
+@@ -2960,9 +3002,16 @@
          + (kActiveShadowPeakAlpha - kInactiveShadowPeakAlpha) * activeT;
      const float shadowSpreadPx = float(kShadowSpreadDip * scale);
 
@@ -341,7 +392,7 @@
          const QRectF quadLocalScaled(-padPx,
                                       -(padPx - offYPx),
                                       double(frameW) + 2.0 * padPx,
-@@ -2980,7 +3005,8 @@
+@@ -2980,7 +3029,8 @@
              0.5f * frameW,
              0.5f * frameH);
          su.cornerRadiusPx = radiusPx;
@@ -351,7 +402,7 @@
          su.windowOpacity = float(w->opacity() * data.opacity());
 
          m_shaders->drawFramelessShadow(quadLocalScaled, su, renderTarget.colorDescription(), scissorRegion, clip);
-@@ -2993,12 +3019,8 @@
+@@ -2993,12 +3043,8 @@
      wu.borderThicknessPx = radiiAllZero(radiusPx) ? 0.0f : float(std::max(1.0, double(kBorderThicknessDip) * scale));
      wu.shadowSpreadPx = shadowSpreadPx;
      wu.shadowPeakAlpha = shadowPeak;
@@ -368,17 +419,26 @@
 
 --- a/cornerseffect.h
 +++ b/cornerseffect.h
-@@ -54,7 +54,8 @@
+@@ -37,6 +37,7 @@
+ namespace KWin
+ {
+ class GLFramebuffer;
++class Item;
+ class GLTexture;
+ }
+
+@@ -54,7 +55,9 @@
      bool redirected = false;
      bool radiusOverridden = false;
      bool forceBlurOverridden = false;
 -    bool hasFramelessShadow = false;
 +    bool hasAnalyticalShadow = false;
 +    bool shadowNeedsRepaint = false;
++    QPointer<KWin::Item> shadowBounds;
      bool initialized = false;
      KWin::BorderRadius savedBorderRadius;
      KWin::RectF lastShadowRepaintRect;
-@@ -141,8 +142,8 @@
+@@ -141,8 +144,8 @@
      void applyPopupForceBlurRole(KWin::EffectWindow *w) const;
 
      QVector4D computeTargetRadiiDip(const KWin::EffectWindow *w) const;

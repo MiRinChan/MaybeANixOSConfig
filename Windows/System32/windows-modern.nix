@@ -14,7 +14,7 @@
     repoRoot = themeRepo;
   };
   icontasksPkg = wmPkgs.icontasks.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/taskbar-icon-animation.patch")];
+    patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/taskbar-multiwindow-backplate.patch")];
   });
   systemtrayPkg = wmPkgs.systemtray.overrideAttrs (old: {
     patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/tray-overflow-center.patch")];
@@ -22,23 +22,6 @@
   roundedCornersPkg = wmPkgs.roundedcorners.overrideAttrs (old: {
     patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/rounded-corners-shadow.patch")];
   });
-  glidePkg = pkgs.callPackage (repoRoot + "/Program Files/Packages/windows-modern/glide.nix") {};
-  windowAnimationPkg = pkgs.runCommand "windows-modern-window-animations" {nativeBuildInputs = [pkgs.jq];} ''
-    for effect in squash maximize; do
-      source="${pkgs.kdePackages.kwin}/share/kwin/effects/$effect"
-      id="windows-modern-$effect"
-      destination="$out/share/kwin/effects/$id"
-      install -Dm644 "$source/contents/code/main.js" "$destination/contents/code/main.js"
-      substituteInPlace "$destination/contents/code/main.js" \
-        --replace-fail 'animationTime(250)' 'animationTime(500)'
-      jq --arg id "$id" '
-        .KPlugin.Id = $id
-        | .KPlugin.EnabledByDefault = false
-        | .KPlugin.Name += " (Windows Modern)"
-      ' "$source/metadata.json" > "$destination/metadata.json"
-    done
-  '';
-
   bundledAssets = themeRepo + "/native-assets";
   effectiveAssetSource =
     if cfg.privateAssets.source != null
@@ -92,12 +75,6 @@
     pkgs.kdePackages.plasma-workspace
   ];
 
-  # Fix upstream nix/packages.nix issues:
-  # - dereference symlinks in scripts/ and color-schemes/ so noBrokenSymlinks passes
-  # - install only the 5 QML applets so compiled C++ applets (icontasks, systemtray) are not shadowed
-  # - fix windowswitcher/layout-templates/lockscreen/screenshot paths
-  # - omit stub icon themes when privateAssets provides the full 26H2 icon packs
-  # - bind switch-mode.sh to the Nix pythonEnv + GI_TYPELIB_PATH + KDE CLI tools
   themePkg = wmPkgs.theme.overrideAttrs (old: {
     patchFlags = (old.patchFlags or ["-p1"]) ++ ["--no-backup-if-mismatch"];
     patches =
@@ -106,79 +83,32 @@
         (repoRoot + "/Program Files/Packages/windows-modern/aurorae-no-native-shadow.patch")
         (repoRoot + "/Program Files/Packages/windows-modern/window-background-blur.patch")
       ];
+    postInstall =
+      (old.postInstall or "")
+      + ''
+        install -Dm644 config/applications/windowsmodern-screenshot.desktop \
+          "$out/share/applications/windowsmodern-screenshot.desktop"
+        mv "$out/share/plasma/shells/org.kde.windowsmodern.lockscreen" \
+          "$out/share/windows-modern/lockscreen"
 
-    installPhase = ''
-            runHook preInstall
-            stage="$(mktemp -d)"
-            python3 scripts/theme/appearance-packages.py "$stage" --component runtime
+        ${lib.optionalString cfg.privateAssets.enable ''
+          rm -r "$out/share/icons/windows-modern" "$out/share/icons/windows-modern-light"
+        ''}
+        ${lib.optionalString (!cfg.privateAssets.enable) patchIconTheme}
 
-            mkdir -p "$out/share/plasma/plasmoids" \
-                     "$out/share/plasma/layout-templates" \
-                     "$out/share/kwin/scripts" \
-                     "$out/share/kwin/tabbox" \
-                     "$out/share/aurorae" \
-                     "$out/share/applications" \
-                     "$out/share/icons" \
-                     "$out/share/wallpapers" \
-                     "$out/share/windows-modern"
-
-            cp -r "$stage/desktoptheme" "$out/share/plasma/desktoptheme"
-            cp -r "$stage/look-and-feel" "$out/share/plasma/look-and-feel"
-            cp -r "$stage/aurorae" "$out/share/aurorae/themes"
-            cp -r "$stage/color-schemes" "$out/share/color-schemes"
-            cp -r "$stage/Kvantum" "$out/share/Kvantum"
-            rm -rf "$stage"
-
-            for applet in \
-              org.kde.windowsmodern.startmenu \
-              org.kde.windowsmodern.showdesktop \
-              org.kde.windowsmodern.digitalclock \
-              org.kde.windowsmodern.search \
-              org.kde.windowsmodern.taskview; do
-              cp -r "plasma/applets/$applet" "$out/share/plasma/plasmoids/$applet"
-            done
-
-            cp -r plasma/layout-templates/org.kde.windowsmodern.panel \
-              "$out/share/plasma/layout-templates/org.kde.windowsmodern.panel"
-
-            for kscript in plasma/kwinscripts/*; do
-              [ -d "$kscript" ] || continue
-              cp -r "$kscript" "$out/share/kwin/scripts/$(basename "$kscript")"
-            done
-
-            cp -r plasma/windowswitcher/org.kde.windowsmodern.alttab \
-              "$out/share/kwin/tabbox/org.kde.windowsmodern.alttab"
-
-            cp -r plasma/shells/org.kde.windowsmodern.lockscreen \
-              "$out/share/windows-modern/lockscreen"
-
-            cp config/applications/windowsmodern-screenshot.desktop \
-              "$out/share/applications/windowsmodern-screenshot.desktop"
-
-            ${lib.optionalString (!cfg.privateAssets.enable) ''
-        cp -r icons/windows-modern "$out/share/icons/windows-modern"
-        cp -r icons/windows-modern-light "$out/share/icons/windows-modern-light"
-        ${patchIconTheme}
-      ''}
-
-            cp -rL scripts "$out/share/windows-modern/scripts"
-            cp -rL color-schemes "$out/share/windows-modern/color-schemes"
-
-            for sm in \
-              "$out/share/plasma/look-and-feel/org.kde.windowsmodern.dark/contents/scripts/switch-mode.sh" \
-              "$out/share/windows-modern/scripts/theme/switch-mode.sh"; do
-              chmod u+w "$sm"
-              substituteInPlace "$sm" \
-                --replace-fail 'set -euo pipefail' 'set -euo pipefail
-      export PATH="${runtimeBinPath}:$PATH"
-      export GI_TYPELIB_PATH="${giTypelibPath}''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-      export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/run/current-system/sw/share}"
-      case ":$XDG_DATA_DIRS:" in *":/run/current-system/sw/share:"*) ;; *) export XDG_DATA_DIRS="$XDG_DATA_DIRS:/run/current-system/sw/share" ;; esac' \
-                --replace-fail '"''${XDG_STATE_HOME:-$HOME/.local/state}/windows-modern-nixos-test/runtime/bin/python3"' '"${wmPkgs.pythonEnv}/bin/python3"'
-            done
-
-            runHook postInstall
-    '';
+        for sm in \
+          "$out/share/plasma/look-and-feel/org.kde.windowsmodern.dark/contents/scripts/switch-mode.sh" \
+          "$out/share/windows-modern/scripts/theme/switch-mode.sh"; do
+          chmod u+w "$sm"
+          substituteInPlace "$sm" \
+            --replace-fail 'set -euo pipefail' 'set -euo pipefail
+        export PATH="${runtimeBinPath}:$PATH"
+        export GI_TYPELIB_PATH="${giTypelibPath}''${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+        export XDG_DATA_DIRS="''${XDG_DATA_DIRS:-/run/current-system/sw/share}"
+        case ":$XDG_DATA_DIRS:" in *":/run/current-system/sw/share:"*) ;; *) export XDG_DATA_DIRS="$XDG_DATA_DIRS:/run/current-system/sw/share" ;; esac' \
+            --replace-fail '"''${XDG_STATE_HOME:-$HOME/.local/state}/windows-modern-nixos-test/runtime/bin/python3"' '"${wmPkgs.pythonEnv}/bin/python3"'
+        done
+      '';
   });
 
   konsoleLauncher = lib.optional cfg.apps.konsole.enable (
@@ -212,7 +142,7 @@
   installSounds = cfg.privateAssets.enable && cfg.privateAssets.installSounds;
 
   configJson = builtins.toJSON {
-    syncVersion = 5;
+    syncVersion = 6;
     inherit (cfg) flavor accent showAccentOnTitleBarsAndBorders showAccentOnStartAndTaskbar;
     transparency = cfg.transparency.enable;
     roundedCorners = cfg.roundedCorners.enable;
@@ -526,24 +456,15 @@
       kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key BorderSizeAuto false
     }
 
-    apply_window_animations() {
-      local effect replacement loaded
-      for effect in squash maximize glide; do
+    migrate_window_effects() {
+      local effect replacement
+      for effect in squash maximize glide slidingpopups; do
         replacement="windows-modern-$effect"
-        kwriteconfig6 --file kwinrc --group Plugins --key "''${effect}Enabled" --type bool false
-        kwriteconfig6 --file kwinrc --group Plugins --key "''${replacement}Enabled" --type bool true
-        loaded="$(busctl --user get-property org.kde.KWin /Effects org.kde.kwin.Effects loadedEffects 2>/dev/null || true)"
-        if [ "$(busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects isEffectSupported s "$replacement")" = "b true" ]; then
-          busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects unloadEffect s "$effect" >/dev/null 2>&1 || true
-          if ! printf '%s\n' "$loaded" | grep -Fq "\"$replacement\""; then
-            if [ "$(busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects loadEffect s "$replacement")" != "b true" ]; then
-              if printf '%s\n' "$loaded" | grep -Fq "\"$effect\""; then
-                busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects loadEffect s "$effect" >/dev/null 2>&1 || true
-              fi
-              echo "windows-modern-apply: could not load $replacement" >&2
-            fi
-          fi
+        if [ "$(kreadconfig6 --file kwinrc --group Plugins --key "''${replacement}Enabled" --default false)" = true ]; then
+          kwriteconfig6 --file kwinrc --group Plugins --key "''${effect}Enabled" --type bool true
         fi
+        kwriteconfig6 --file kwinrc --group Plugins --key "''${replacement}Enabled" --delete
+        busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects unloadEffect s "$replacement" >/dev/null 2>&1 || true
       done
     }
 
@@ -558,14 +479,15 @@
       done
 
       apply_resize_borders
-      apply_window_animations
+      for effect in squash maximize glide slidingpopups; do
+        kwriteconfig6 --file kwinrc --group Plugins --key "''${effect}Enabled" --type bool true
+      done
       kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnLeft ""
       kwriteconfig6 --file kwinrc --group org.kde.kdecoration2 --key ButtonsOnRight IAX
       kwriteconfig6 --file kwinrc --group TabBox --key LayoutName org.kde.windowsmodern.alttab
       kwriteconfig6 --file kwinrc --group TabBox --key MultiScreenMode 1
       kwriteconfig6 --file kwinrc --group Plugins --key overviewEnabled --type bool true
       kwriteconfig6 --file kwinrc --group Plugins --key minimizeallEnabled --type bool true
-      kwriteconfig6 --file kwinrc --group Plugins --key slidingpopupsEnabled --type bool true
       kwriteconfig6 --file kwinrc --group Plugins --key windowapertureEnabled --type bool false
       kwriteconfig6 --file kwinrc --group Plugins --key kwin_effect_windowsmodern_cornersEnabled --type bool ${lib.boolToString cfg.roundedCorners.enable}
       for kscript in "$theme_store"/share/kwin/scripts/*/; do
@@ -718,7 +640,7 @@
 
       if [ "$prev_config_hash" != "$config_hash" ]; then
         apply_resize_borders
-        apply_window_animations
+        migrate_window_effects
         if [ "${cfg.accent}" = "auto" ]; then
           "$theme_store/share/windows-modern/scripts/theme/switch-mode.sh" --automatic-accent || true
         else
@@ -794,7 +716,7 @@
     fi
 
     busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects unloadEffect s kwin_effect_windowsmodern_corners >/dev/null 2>&1 || true
-    for effect in windows-modern-squash windows-modern-maximize windows-modern-glide; do
+    for effect in windows-modern-squash windows-modern-maximize windows-modern-glide windows-modern-slidingpopups; do
       busctl --user call org.kde.KWin /Effects org.kde.kwin.Effects unloadEffect s "$effect" >/dev/null 2>&1 || true
     done
     for id in org.kde.windowsmodern.osd org.kde.windowsmodern.snapkeys org.kde.windowsmodern.snaplayouts; do
@@ -892,8 +814,6 @@ in {
         [
           themePkg
           icontasksPkg
-          windowAnimationPkg
-          glidePkg
           systemtrayPkg
           wmPkgs.contextmenu
           wmPkgs.kvantum

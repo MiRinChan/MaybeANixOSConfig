@@ -798,16 +798,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1796181565,
-        "narHash": "sha256-mcxRve7P5Wy/m9s6tIw+EcAsIy0Z4Nsfylis+5BUfD4=",
+        "lastModified": 1796279128,
+        "narHash": "sha256-vQqegoj9eI7OW2yVtrZ/IPu+3qWZCdC8Vjq/yzoWHdk=",
         "owner": "YohakuSama",
         "repo": "Windows-11-KDE-Theme",
-        "rev": "45ad28e2601241835fbe0de6668e12972f2cf7f7",
+        "rev": "c9d3517258591fd25a2f58e37ec6fefec849013a",
         "type": "github"
       },
       "original": {
         "owner": "YohakuSama",
         "repo": "Windows-11-KDE-Theme",
+        "rev": "c9d3517258591fd25a2f58e37ec6fefec849013a",
         "type": "github"
       }
     }

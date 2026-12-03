@@ -104,6 +104,7 @@ in {
     win11QemuPat
     docker-compose # provide docker-compose command
     inputs.winapps.packages.${stdenv.hostPlatform.system}.winapps
+    inputs.winapps.packages.${stdenv.hostPlatform.system}.winapps-launcher
     # winboat # provide winboat for managing windows containers
   ];
   environment.etc = {

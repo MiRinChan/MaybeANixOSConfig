@@ -1,0 +1,186 @@
+--- a/core/materials/window-frames.py
++++ b/core/materials/window-frames.py
+@@ -100,7 +100,7 @@
+ CORNERS = ('topleft', 'topright', 'bottomleft', 'bottomright')
+
+
+-def render(mode, active_color=None):
++def render(mode, active_color=None, *, translucent=True):
+     if active_color is not None and not re.fullmatch(r"#[0-9A-Fa-f]{6}", active_color):
+         raise ValueError("Invalid active window color")
+     bg = BASE_COLORS[mode]
+@@ -111,6 +111,9 @@
+              f'  <style id="current-color-scheme">.ColorScheme-Background {{ color: {bg}; }}</style>']
+     neutral_fill = 'class="ColorScheme-Background" fill="currentColor"'
+     active_fill = f'fill="{active_color}"' if active_color else neutral_fill
++    if translucent:
++        neutral_fill += ' fill-opacity="0.85"'
++        active_fill += ' fill-opacity="0.85"'
+     for row, (prefix, border) in enumerate((('decoration', active),
+                                           ('decoration-inactive', inactive))):
+         fill = active_fill if row == 0 else neutral_fill
+@@ -132,6 +135,15 @@
+                   ('center', f'translate(12 {y+8})', f'<rect width="32" height="32" {fill}/>')]
+         for part, transform, content in pieces:
+             lines.append(f'  <g id="{prefix}-{part}" transform="{transform}">{content}</g>')
++    # Aurorae uses this mask to request KWin blur for the decoration.
++    lines.append('  <rect id="mask-center" x="55" y="5" width="16" height="16"/>')
++    for i, corner in enumerate(CORNERS):
++        transform = ('', 'translate(8 0) scale(-1 1)',
++                     'translate(0 8) scale(1 -1)', 'translate(8 8) scale(-1 -1)')[i]
++        lines.append(f'  <g id="mask-{corner}" transform="translate({55 + i * 9} 26) {transform}">'
++                     '<path d="M0 8 A8 8 0 0 1 8 0 L8 8 Z"/></g>')
++    for i, edge in enumerate(EDGES):
++        lines.append(f'  <rect id="mask-{edge}" x="{55 + i * 9}" y="36" width="8" height="8"/>')
+     # KWin uses this separate no-padding surface when maximized.
+     for row, (prefix, border) in enumerate((('decoration-maximized', active),
+                                              ('decoration-maximized-inactive', inactive))):
+@@ -308,7 +320,7 @@
+     return svg
+
+
+-def plan_local(aurorae_dir, kvantum_dir, colors, owned_file=None):
++def plan_local(aurorae_dir, kvantum_dir, colors, owned_file=None, *, translucent=True):
+     # The same Kvantum SVG carries the accent and material bindings.
+     # Reject externally managed paths and stage all outputs before writing.
+     check_owned = _theme_files.owned_file if owned_file is None else owned_file
+@@ -326,14 +338,14 @@
+                 raise ValueError(f"Refusing externally managed decoration: {decoration.parent}")
+             if decoration.exists() or decoration.is_symlink():
+                 old = check_owned(decoration).read_bytes()
+-                # Only replace our generated frame. Recognize either the
+-                # pristine neutral frame or an exact prior static-tint output.
+-                if old != render(mode).encode("utf-8"):
++                # The transparency toggle can start from either generated frame.
++                if old not in {render(mode, translucent=value).encode("utf-8")
++                               for value in (True, False)}:
+                     node = ET.fromstring(old).find(".//*[@id='decoration-center']")
+                     fill = node[0].get("fill") if node is not None and len(node) else None
+                     if not fill or not re.fullmatch(r"#[0-9A-Fa-f]{6}", fill) or old != render(mode, fill).encode("utf-8"):
+                         raise ValueError(f"Decoration differs from the generated window frame: {decoration}")
+-                new = render(mode, active).encode("utf-8")
++                new = render(mode, active, translucent=translucent).encode("utf-8")
+                 if old != new:
+                     pending[decoration] = (old, new)
+         if kvantum_dir is not None:
+@@ -350,9 +362,9 @@
+     """Stage only the owned transparency keys and native frame selectors."""
+     check_owned = _theme_files.owned_file if owned_file is None else owned_file
+     pending = {}
+-    opaque = ("translucent_windows", "transparent_dolphin_view",
+-              "transparent_pcmanfm_sidepane", "transparent_pcmanfm_view")
+-    blur = ("blurring", "popup_blurring", "blur_translucent")
++    opaque = ("transparent_dolphin_view", "transparent_pcmanfm_sidepane",
++              "transparent_pcmanfm_view")
++    blur = ("translucent_windows", "blurring", "popup_blurring", "blur_translucent")
+     if kvantum_dir is not None and (kvantum_dir.is_symlink() or kvantum_dir.parent.is_symlink()):
+         raise ValueError(f"Refusing externally managed Kvantum directory: {kvantum_dir}")
+     include_kvantum = kvantum_dir is not None and kvantum_dir.exists()
+@@ -677,7 +689,8 @@
+             owned_file(aurorae_dir / f"windows-modern-{mode}-aurorae" / "decoration.svg")
+             if check_kvantum:
+                 owned_file(kvantum_dir / (name + ".svg"))
+-    pending = plan_local(aurorae_dir, kvantum_dir, colors, owned_file)
++    pending = plan_local(aurorae_dir, kvantum_dir, colors, owned_file,
++                         translucent=transparency is None or transparency[2])
+     if transparency is not None:
+         plasma_dir, popup_source, enabled = transparency
+         pending.update(plan_transparency(kvantum_dir, plasma_dir, popup_source,
+--- a/platform/plasma/appearance/switch-mode.sh
++++ b/platform/plasma/appearance/switch-mode.sh
+@@ -216,43 +216,6 @@
+     fi
+ }
+
+-sync_material() {
+-    local current_scheme current_style current_mode python result kvantum_style=false
+-    current_scheme="$(read_key kdeglobals General ColorScheme)"
+-    current_style="$(read_key kdeglobals KDE widgetStyle)"
+-    case "$current_scheme" in
+-        WindowsModernDark) current_mode=dark ;;
+-        WindowsModernLight) current_mode=light ;;
+-        *) return 0 ;;
+-    esac
+-    case "${current_style,,}" in
+-        kvantum|kvantum-dark)
+-            kvantum_style=true
+-            case "$current_mode:${current_style,,}" in
+-                dark:kvantum-dark|light:kvantum) ;;
+-                *) return 0 ;;
+-            esac ;;
+-    esac
+-    # Off is independent of the accent mode; avoid launching the decoder.
+-    [ ! -e "$data/windows-modern/transparency-off" ] &&
+-        [ ! -L "$data/windows-modern/transparency-off" ] &&
+-        [ ! -e "$HOME/.local/share/windows-modern/transparency-off" ] &&
+-        [ ! -L "$HOME/.local/share/windows-modern/transparency-off" ] || return 0
+-    python="$(accent_python)" || return 1
+-    result="$("$python" -I -B "$(dirname -- "${BASH_SOURCE[0]}")/window-frames.py" --sync-live "$current_mode")" || return $?
+-    case "$result" in
+-        changed)
+-            # Do not restart KWin or applications. Same-mode reload is best effort.
+-            busctl --user call org.kde.KWin /KWin org.kde.KWin reconfigure >/dev/null || true
+-            if [ "$kvantum_style" = true ]; then
+-                busctl --user emit /KGlobalSettings org.kde.KGlobalSettings notifyChange ii 2 0 || true
+-            fi
+-            printf '%s\n' "Window material assets updated; open applications may need reopening." ;;
+-        unchanged|retained|skipped) ;;
+-        *) echo "Unexpected window material synchronization result." >&2; return 1 ;;
+-    esac
+-}
+-
+ publish_kvantum_reload() {
+     local python
+     [ -f "$config/Kvantum/Windows-modern/accent-bindings.json" ] || return 0
+@@ -262,14 +225,7 @@
+ }
+
+ sync_appearance() {
+-    local accent_status=0 material_status=0
+-    # They share the appearance lock and Kvantum atlas. Finish both paths
+-    # even if one fails, then preserve the existing bounded stale retry.
+-    sync_accent sync || accent_status=$?
+-    sync_material || material_status=$?
+-    if [ "$accent_status" -eq 75 ] || [ "$material_status" -eq 75 ]; then return 75; fi
+-    [ "$accent_status" -eq 0 ] || return "$accent_status"
+-    [ "$material_status" -eq 0 ] || return "$material_status"
++    sync_accent sync || return $?
+     publish_kvantum_reload
+ }
+
+@@ -353,15 +309,6 @@
+                  --popup-source "$popup_source"
+                  --transparency "$target_transparency"
+                  --transparency-state "$marker")
+-        if [ "$target_transparency" = on ]; then
+-            if command -v busctl >/dev/null &&
+-               busctl --user --timeout=3s introspect org.kde.plasmashell /WindowsModernWallpaper \
+-                   org.kde.WindowsModern.Wallpaper >/dev/null 2>&1; then
+-                wf_args+=(--wallpaper-live)
+-            else
+-                wf_args+=(--wallpaper-config "$config/plasma-org.kde.plasma.desktop-appletsrc")
+-            fi
+-        fi
+         "$python" -I -B "$script_dir/window-frames.py" "${wf_args[@]}" || exit 1
+         if [ "$target_transparency" = on ]; then
+             kwriteconfig6 --notify --file kwinrc --group Plugins --key blurEnabled true
+--- a/platform/qt/kvantum/style/Windows-modern.kvconfig.in
++++ b/platform/qt/kvantum/style/Windows-modern.kvconfig.in
+@@ -32,7 +32,7 @@
+ menubar_mouse_tracking=true
+ toolbutton_style=0
+ double_click=false
+-translucent_windows=false
++translucent_windows=true
+ blurring=true
+ popup_blurring=true
+ vertical_spin_indicators=false
+@@ -62,7 +62,7 @@
+ tree_branch_line=false
+ no_window_pattern=false
+ opaque=kaffeine,kmplayer,subtitlecomposer,kdenlive,vlc,smplayer,smplayer2,avidemux,avidemux2_qt4,avidemux3_qt4,avidemux3_qt5,kamoso,QtCreator,VirtualBox,trojita,dragon,digikam
+-reduce_window_opacity=0
++reduce_window_opacity=15
+ respect_DE=true
+ scrollable_menu=false
+ submenu_delay=150

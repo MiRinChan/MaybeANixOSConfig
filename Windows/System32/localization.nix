@@ -24,6 +24,13 @@
       ];
     };
   };
+
+  environment.etc."xdg/kwinrc".text = ''
+    [Wayland]
+    InputMethod=/run/current-system/sw/share/applications/fcitx5-wayland-launcher.desktop
+    VirtualKeyboardEnabled=true
+  '';
+
   # chrony 对时：中国大陆、香港、美国时间源
   services.chrony = {
     enable = true;

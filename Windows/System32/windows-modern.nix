@@ -47,10 +47,30 @@
     then bundledAssets
     else null;
 
-  privateAssetsPkg = wmPkgs.buildPrivateAssets {
-    source = effectiveAssetSource;
-    inherit (cfg.privateAssets) installFonts installCursors installSounds;
-  };
+  patchIconTheme = ''
+    iconTheme="$out/share/icons/windows-modern"
+    substituteInPlace "$iconTheme/index.theme" \
+      --replace-fail 'Inherits=hicolor' 'Inherits=breeze,Adwaita,hicolor'
+
+    # Dolphin looks up the directory MIME icon before the generic folder icon.
+    if [ -f "$iconTheme/places/folder.svg" ] && [ ! -e "$iconTheme/mimetypes/inode-directory.svg" ]; then
+      mkdir -p "$iconTheme/mimetypes"
+      ln -s ../places/folder.svg "$iconTheme/mimetypes/inode-directory.svg"
+    fi
+
+    # Older System Monitor pages use the Homerun launcher icon.
+    if [ -f "$iconTheme/actions/applications-all-symbolic.svg" ] && [ ! -e "$iconTheme/actions/homerun.svg" ]; then
+      ln -s applications-all-symbolic.svg "$iconTheme/actions/homerun.svg"
+    fi
+  '';
+
+  privateAssetsPkg =
+    (wmPkgs.buildPrivateAssets {
+      source = effectiveAssetSource;
+      inherit (cfg.privateAssets) installFonts installCursors installSounds;
+    }).overrideAttrs (old: {
+      postInstall = (old.postInstall or "") + patchIconTheme;
+    });
 
   giTypelibPath = "${lib.getLib pkgs.glib}/lib/girepository-1.0:${pkgs.gobject-introspection}/lib/girepository-1.0";
 
@@ -79,7 +99,13 @@
   # - omit stub icon themes when privateAssets provides the full 26H2 icon packs
   # - bind switch-mode.sh to the Nix pythonEnv + GI_TYPELIB_PATH + KDE CLI tools
   themePkg = wmPkgs.theme.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/aurorae-no-native-shadow.patch")];
+    patchFlags = (old.patchFlags or ["-p1"]) ++ ["--no-backup-if-mismatch"];
+    patches =
+      (old.patches or [])
+      ++ [
+        (repoRoot + "/Program Files/Packages/windows-modern/aurorae-no-native-shadow.patch")
+        (repoRoot + "/Program Files/Packages/windows-modern/window-background-blur.patch")
+      ];
 
     installPhase = ''
             runHook preInstall
@@ -132,6 +158,7 @@
             ${lib.optionalString (!cfg.privateAssets.enable) ''
         cp -r icons/windows-modern "$out/share/icons/windows-modern"
         cp -r icons/windows-modern-light "$out/share/icons/windows-modern-light"
+        ${patchIconTheme}
       ''}
 
             cp -rL scripts "$out/share/windows-modern/scripts"
@@ -346,6 +373,39 @@
 
     wait_dbus org.kde.plasmashell
     wait_dbus org.kde.KWin
+
+    # Flatpak exposes these user icon indexes through /run/host/user-share.
+    icon_store="${
+      if cfg.privateAssets.enable
+      then privateAssetsPkg
+      else themePkg
+    }/share/icons"
+    icon_index_changed=false
+    for name in windows-modern windows-modern-light; do
+      icon_dir="$wm_data/icons/$name"
+      index="$icon_dir/index.theme"
+      marker="# Managed by windows-modern-nixos"
+      if [ -L "$wm_data/icons" ] || [ -L "$icon_dir" ] || [ -L "$index" ]; then
+        continue
+      fi
+      if [ -e "$index" ] && ! grep -Fxq "$marker" "$index"; then
+        continue
+      fi
+      if [ -f "$index" ] && grep -Fxq "# Source: $icon_store/$name" "$index"; then
+        continue
+      fi
+      mkdir -p "$icon_dir"
+      temp_index="$(mktemp "$icon_dir/.index.theme.XXXXXX")"
+      cat "$icon_store/$name/index.theme" > "$temp_index"
+      printf '\n%s\n# Source: %s\n' "$marker" "$icon_store/$name" >> "$temp_index"
+      chmod 0644 "$temp_index"
+      mv -fT "$temp_index" "$index"
+      icon_index_changed=true
+    done
+    if [ "$icon_index_changed" = true ]; then
+      rm -f "$wm_cache/icon-cache.kcache"
+      busctl --user emit /KIconLoader org.kde.KIconLoader iconChanged i 0 || true
+    fi
 
     prev_enabled=""
     prev_theme_store=""
@@ -700,6 +760,7 @@
         pkgs.python3
         pkgs.bash
         pkgs.coreutils
+        pkgs.gnugrep
         pkgs.systemd
         pkgs.dbus
         pkgs.jq
@@ -781,6 +842,16 @@
            "$wm_data/wallpapers/Windows-modern-lock" \
            "$wm_data/plasma/shells/org.kde.plasma.desktop" \
            "$wm_data/windows-modern/transparency-off"
+
+    for name in windows-modern windows-modern-light; do
+      icon_dir="$wm_data/icons/$name"
+      index="$icon_dir/index.theme"
+      if [ ! -L "$wm_data/icons" ] && [ ! -L "$icon_dir" ] && [ ! -L "$index" ] &&
+        [ -f "$index" ] && grep -Fxq '# Managed by windows-modern-nixos' "$index"; then
+        rm -f "$index"
+        rmdir "$icon_dir" 2>/dev/null || true
+      fi
+    done
 
     kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
     busctl --user call org.kde.KWin /KWin org.kde.KWin reconfigure >/dev/null 2>&1 || true

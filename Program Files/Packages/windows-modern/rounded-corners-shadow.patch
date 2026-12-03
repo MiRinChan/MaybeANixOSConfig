@@ -54,8 +54,8 @@
 -
 -    const bool wantForceBlur = wantFramelessShadow && m_transparencyEnabled && m_blurEnabled;
 +    state.hasAnalyticalShadow = wantAnalyticalShadow;
-+
-+    const bool wantForceBlur = wantAnalyticalShadow && !w->hasDecoration() && m_transparencyEnabled && m_blurEnabled;
++    // The analytical shadow marks the window as transformed during painting.
++    const bool wantForceBlur = wantAnalyticalShadow && m_transparencyEnabled && m_blurEnabled && (!w->hasDecoration() || w->decorationHasAlpha());
      if (wantForceBlur) {
          w->setData(KWin::WindowForceBlurRole, QVariant(true));
          state.forceBlurOverridden = true;

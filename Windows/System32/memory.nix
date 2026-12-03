@@ -194,13 +194,18 @@ in {
   # so keep the desktop/audio hierarchy in [100, 200) to get real tiering without
   # lowering user@1000's floor or leaking negative oom_score_adj into app scopes.
   systemd.user.units = {
-    "plasma-kwin_wayland.service" = mkUserOomDropin 100;
     "plasma-plasmashell.service" = mkUserOomDropin 120;
     "plasma-ksmserver.service" = mkUserOomDropin 120;
     "plasma-kded6.service" = mkUserOomDropin 150;
   };
 
   systemd.user.services = {
+    plasma-kwin_wayland = {
+      overrideStrategy = "asDropin";
+      enableDefaultPath = false;
+      serviceConfig.OOMScoreAdjust = 100;
+    };
+
     dbus-broker = {
       overrideStrategy = "asDropin";
       enableDefaultPath = false;

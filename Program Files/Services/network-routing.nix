@@ -108,6 +108,30 @@ in {
 
   services.tailscale = {
     enable = true;
+    # Use the upstream release until nixpkgs includes hybrid ML-KEM handshakes.
+    package = let
+      version = "1.106.3";
+      archive = pkgs.fetchurl {
+        url = "https://pkgs.tailscale.com/stable/tailscale_${version}_amd64.tgz";
+        hash = "sha256-rFRIpFSYjSRjrKRna6kKkw1MgQFpwf1pHCDARmkkNeI=";
+      };
+    in
+      pkgs.runCommand "tailscale-${version}" {
+        inherit version;
+        meta.mainProgram = "tailscale";
+        nativeBuildInputs = [pkgs.makeWrapper];
+      } ''
+        tar -xzf ${archive} --strip-components=1
+        install -Dm755 tailscale "$out/bin/tailscale"
+        install -Dm755 tailscaled "$out/bin/tailscaled"
+        ln -s ${pkgs.tailscale}/bin/get-authkey "$out/bin/get-authkey"
+        wrapProgram "$out/bin/tailscaled" \
+          --prefix PATH : ${lib.makeBinPath [pkgs.getent pkgs.iproute2 pkgs.iptables pkgs.shadow]} \
+          --suffix PATH : ${lib.makeBinPath [pkgs.procps]}
+        sed -i -e "s#/usr/sbin#$out/bin#" -e '/^EnvironmentFile=/d' systemd/tailscaled.service
+        substituteInPlace systemd/tailscale-wait-online.service --replace-fail /usr/bin "$out/bin"
+        install -Dm444 -t "$out/lib/systemd/system" systemd/{tailscaled.service,tailscale-online.target,tailscale-wait-online.service}
+      '';
     extraSetFlags = ["--operator=mirin"];
   };
   networking.firewall = {

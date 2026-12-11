@@ -33,7 +33,7 @@
   patchIconTheme = ''
     iconTheme="$out/share/icons/windows-modern"
     substituteInPlace "$iconTheme/index.theme" \
-      --replace-fail 'Inherits=hicolor' 'Inherits=breeze,Adwaita,hicolor'
+      --replace-fail 'Inherits=breeze,hicolor' 'Inherits=breeze,Adwaita,hicolor'
 
     # Dolphin looks up the directory MIME icon before the generic folder icon.
     if [ -f "$iconTheme/places/folder.svg" ] && [ ! -e "$iconTheme/mimetypes/inode-directory.svg" ]; then
@@ -77,12 +77,7 @@
 
   themePkg = wmPkgs.theme.overrideAttrs (old: {
     patchFlags = (old.patchFlags or ["-p1"]) ++ ["--no-backup-if-mismatch"];
-    patches =
-      (old.patches or [])
-      ++ [
-        (repoRoot + "/Program Files/Packages/windows-modern/aurorae-no-native-shadow.patch")
-        (repoRoot + "/Program Files/Packages/windows-modern/window-background-blur.patch")
-      ];
+    patches = (old.patches or []) ++ [(repoRoot + "/Program Files/Packages/windows-modern/aurorae-no-native-shadow.patch")];
     postInstall =
       (old.postInstall or "")
       + ''

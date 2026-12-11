@@ -4,6 +4,76 @@
   pkgs,
   ...
 }: let
+  expSkill = ".gemini/config/skills/exp";
+  codex = lib.escapeShellArg "${config.home.profileDirectory}/bin/codex";
+  gptWorker = pkgs.writeShellScript "exp-gpt-worker" ''
+    set -euo pipefail
+    export PATH=${lib.makeBinPath [pkgs.coreutils]}:$PATH
+    usage() {
+      echo "Usage: gpt-worker [-m MODEL] [-e EFFORT] [-d RUN_DIR] WORKSPACE BRIEF_FILE" >&2
+      exit 2
+    }
+    model=gpt-6.2-sol
+    effort=medium
+    run_dir=
+    while getopts ':m:e:d:h' opt; do
+      case $opt in
+        m) model=$OPTARG ;;
+        e) effort=$OPTARG ;;
+        d) run_dir=$OPTARG ;;
+        *) usage ;;
+      esac
+    done
+    shift $((OPTIND - 1))
+    [[ $# -eq 2 ]] || usage
+    workspace=$1
+    brief=$2
+    if [[ ! $model =~ ^gpt-[0-9]+(\.[0-9]+)*-sol$ ]]; then
+      echo "MODEL must be a GPT Sol model (gpt-<version>-sol)." >&2
+      exit 2
+    fi
+    case $effort in
+      low | medium | high | xhigh | max | ultra) ;;
+      *)
+        echo "EFFORT must be one of: low medium high xhigh max ultra." >&2
+        exit 2
+        ;;
+    esac
+    if [[ $workspace != /* || ! -d $workspace ]]; then
+      echo "WORKSPACE must be an absolute directory." >&2
+      exit 2
+    fi
+    if [[ ! -f $brief || ! -r $brief || ! -s $brief ]]; then
+      echo "BRIEF_FILE must be a readable, non-empty file." >&2
+      exit 2
+    fi
+    if [[ -z $run_dir ]]; then
+      run_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/exp/runs/$(date +%Y%m%dT%H%M%S)-$$"
+    fi
+    mkdir -p -- "$run_dir"
+    report=$run_dir/report.md
+    log=$run_dir/log.txt
+    echo "model=$model effort=$effort workspace=$workspace"
+    echo "log: $log"
+
+    cd -- "$workspace"
+    unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
+    status=0
+    ${codex} -c 'forced_login_method="chatgpt"' -c "model_reasoning_effort=\"$effort\"" -a never exec \
+      --ignore-user-config --ephemeral --skip-git-repo-check -s workspace-write \
+      -m "$model" -o "$report" - <"$brief" >"$log" 2>&1 || status=$?
+
+    echo "exit: $status"
+    if [[ -s $report ]]; then
+      echo "report: $report"
+      echo "----"
+      cat -- "$report"
+    else
+      echo "No report written; last log lines:"
+      tail -n 40 -- "$log"
+    fi
+    exit "$status"
+  '';
   jsonFormat = pkgs.formats.json {};
   staticMcpConfig = jsonFormat.generate "antigravity-mcp-config.json" {
     mcpServers.nixos = {
@@ -23,6 +93,11 @@ in {
       staticSettings = staticMcpConfig;
     }
   );
+
+  home.file = {
+    "${expSkill}/SKILL.md".source = ./exp/SKILL.md;
+    "${expSkill}/gpt-worker".source = gptWorker;
+  };
 
   home.packages = [
     pkgs.mcp-nixos

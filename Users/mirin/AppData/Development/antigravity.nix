@@ -10,14 +10,16 @@
     set -euo pipefail
     export PATH=${lib.makeBinPath [pkgs.coreutils]}:$PATH
     usage() {
-      echo "Usage: gpt-worker [-m MODEL] [-e EFFORT] [-d RUN_DIR] WORKSPACE BRIEF_FILE" >&2
+      echo "Usage: gpt-worker [-r] [-m MODEL] [-e EFFORT] [-d RUN_DIR] WORKSPACE BRIEF_FILE" >&2
       exit 2
     }
     model=gpt-6.2-sol
     effort=medium
     run_dir=
-    while getopts ':m:e:d:h' opt; do
+    readonly_mode=0
+    while getopts ':rm:e:d:h' opt; do
       case $opt in
+        r) readonly_mode=1 ;;
         m) model=$OPTARG ;;
         e) effort=$OPTARG ;;
         d) run_dir=$OPTARG ;;
@@ -28,8 +30,15 @@
     [[ $# -eq 2 ]] || usage
     workspace=$1
     brief=$2
-    if [[ ! $model =~ ^gpt-[0-9]+(\.[0-9]+)*-sol$ ]]; then
-      echo "MODEL must be a GPT Sol model (gpt-<version>-sol)." >&2
+    if [[ $model =~ ^gpt-[0-9]+(\.[0-9]+)*-sol$ ]]; then
+      :
+    elif [[ $model =~ ^gpt-[0-9]+(\.[0-9]+)*-astra$ ]]; then
+      if [[ $readonly_mode -ne 1 ]]; then
+        echo "GPT Astra models require read-only mode (-r)." >&2
+        exit 2
+      fi
+    else
+      echo "MODEL must be a GPT Sol or Astra model (gpt-<version>-sol or gpt-<version>-astra)." >&2
       exit 2
     fi
     case $effort in
@@ -53,14 +62,26 @@
     mkdir -p -- "$run_dir"
     report=$run_dir/report.md
     log=$run_dir/log.txt
-    echo "model=$model effort=$effort workspace=$workspace"
+    if [[ $readonly_mode -eq 1 ]]; then
+      mode=read-only+net
+      sandbox_args=(
+        -c 'default_permissions="audit"'
+        -c 'permissions.audit.extends=":read-only"'
+        -c 'permissions.audit.network.enabled=true'
+        -c 'web_search="live"'
+      )
+    else
+      mode=workspace-write
+      sandbox_args=(-s workspace-write)
+    fi
+    echo "model=$model effort=$effort mode=$mode workspace=$workspace"
     echo "log: $log"
 
     cd -- "$workspace"
     unset OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
     status=0
     ${codex} -c 'forced_login_method="chatgpt"' -c "model_reasoning_effort=\"$effort\"" -a never exec \
-      --ignore-user-config --ephemeral --skip-git-repo-check -s workspace-write \
+      --ignore-user-config --ephemeral --skip-git-repo-check "''${sandbox_args[@]}" \
       -m "$model" -o "$report" - <"$brief" >"$log" 2>&1 || status=$?
 
     echo "exit: $status"

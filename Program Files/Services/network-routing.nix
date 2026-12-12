@@ -260,7 +260,10 @@ in {
       }
     '';
   };
-  systemd.services.throne-tailscale-rules = {
+  systemd.services.throne-tailscale-rules = let
+    # Route Windows guest traffic through main before the Tailscale rule at 5270.
+    win11WifiRule = "pref 5260 iif virbr-win11 from 192.168.123.0/24 lookup main";
+  in {
     description = "Policy routing rules for Throne TUN and Tailscale coexistence";
     after = ["network-pre.target"];
     wantedBy = ["multi-user.target"];
@@ -280,8 +283,11 @@ in {
         ip "$family" rule add pref 5204 fwmark 0x2023 lookup main suppress_prefixlength 0
         ip "$family" rule add pref 5205 fwmark 0x2023 lookup 2022
       done
+      while ip -4 rule del ${win11WifiRule} 2>/dev/null; do :; done
+      ip -4 rule add ${win11WifiRule}
     '';
     preStop = ''
+      while ip -4 rule del ${win11WifiRule} 2>/dev/null; do :; done
       for family in -4 -6; do
         for pref in 5200 5201 5202 5204 5205; do
           while ip "$family" rule del pref "$pref" 2>/dev/null; do :; done

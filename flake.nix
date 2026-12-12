@@ -45,11 +45,6 @@
       url = "github:ilysenko/codex-desktop-linux";
     };
 
-    mooling-nix-packages = {
-      url = "github:Mooling0602/nix-packages";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
     prince213 = {
       url = "github:Prince213/nix-packages";
       inputs.nixpkgs.follows = "nixpkgs";

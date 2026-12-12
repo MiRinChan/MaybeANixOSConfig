@@ -5,7 +5,7 @@
   pkgs,
   ...
 }: let
-  codexBin = inputs.mooling-nix-packages.packages.${pkgs.stdenv.hostPlatform.system}.codex-bin;
+  codex = pkgs.llm-agents.codex;
   configSync = pkgs.writeShellScriptBin "codex-config-sync" ''
     exec ${pkgs.python3}/bin/python3 ${./codex-config-sync.py} "$@"
   '';
@@ -91,11 +91,11 @@ in {
 
   home.packages = [
     codexGuiSudo
-    codexBin
+    codex
     (lib.hiPrio (pkgs.writeShellScriptBin "codex" ''
       export HOME="/home/mirin"
       export CODEX_HOME="/home/mirin/.codex"
-      exec ${codexBin}/bin/codex -c "forced_chatgpt_workspace_id = \"6e207cf8-4441-4749-a966-3178e8023767\"" "$@"
+      exec ${codex}/bin/codex -c "forced_chatgpt_workspace_id = \"6e207cf8-4441-4749-a966-3178e8023767\"" "$@"
     ''))
     configSync
     pkgs.mcp-nixos

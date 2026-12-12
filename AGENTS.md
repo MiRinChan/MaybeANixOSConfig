@@ -60,7 +60,7 @@ nix build .#<package> --no-link
 | `Program Files/Applications/` | System apps and runtimes: Codex system/udev/nix-ld glue (`codex.nix`), FHS + `nix-ld` (`fhs.nix`), OpenRGB + Solaar (`openrgb.nix`), Steam + Gamescope + CUDA Sunshine (`steam.nix`), CLI/desktop/accessibility tools + `nh`/GPG/SSH (`system-tools.nix`), and QEMU/KVM + custom Win11 virgl/PAT + rootless Btrfs Docker + WinApps (`virtualization.nix`) |
 | `Program Files/Services/` | System services and routing: Mosh/usbmuxd/pcscd/udisks2 (`device-integration.nix`), Throne TUN + Tailscale + NTP Wi-Fi + VM cgroup kill-switch routing (`network-routing.nix`), and VeraCrypt HDD auto-mount at `/home/mirin/.HHD` (`veracrypt-hhd.nix`) |
 | `Program Files/Scripts/` | Service scripts and unit tests (`vm-cgroup-nft-sync.py`, `test-vm-cgroup-nft-sync.py`) |
-| `Program Files/Packages/` | Public custom derivations (`gallant-terminal-nerd`, `openai-sans`, `scrcpy3`, `tsuyaku`, `dsh`) plus internal packages and patches (`signon-plugin-oauth2`, `signon-ui`, `iloader-client-info.patch`, `win11-virt/`) |
+| `Program Files/Packages/` | Public custom derivations (`gallant-terminal-nerd`, `openai-sans`, `scrcpy3`, `tsuyaku`, `dsh`) plus internal packages and patches (`signon-plugin-oauth2`, `signon-ui`, `win11-virt/`) |
 | `Program Files/Overlays/` | Public overlays (`additions`, `llm-agents`, `modifications`, `master-packages`, `unstable-packages`, `stable-packages`, `d209-packages`, `cached-librewolf`) |
 | `ProgramData/SOPS/` | Encrypted SOPS secret documents (`system.json` for host root secrets, `mirin.yaml` for user secrets); never plaintext or empty placeholders |
 | `Windows/System32/default.nix` | NixOS system module aggregation only |

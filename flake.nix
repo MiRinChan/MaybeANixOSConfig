@@ -18,7 +18,7 @@
     flatpak.url = "github:gmodena/nix-flatpak?ref=v0.4.1";
 
     windows-11-kde-theme = {
-      url = "github:YohakuSama/Windows-11-KDE-Theme/ad21f7f2c8c1252fde2d7b8d34f5726fc74516b8";
+      url = "github:YohakuSama/Windows-11-KDE-Theme/7346ccb71523d27f2166623589d8a82e250d5c6b";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

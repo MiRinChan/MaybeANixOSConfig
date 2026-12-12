@@ -17,7 +17,6 @@
     flavor = "dark";
     enable = true;
     accent = "#FF529F";
-    boot.plymouth.enable = false;
   };
 
   # https://nixos.wiki/wiki/FAQ/When_do_I_update_stateVersion

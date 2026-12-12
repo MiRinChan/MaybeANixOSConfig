@@ -1,3 +1,5 @@
+diff --git a/cornerseffect.cpp b/cornerseffect.cpp
+index 867922f..f4c853e 100644
 --- a/cornerseffect.cpp
 +++ b/cornerseffect.cpp
 @@ -12,6 +12,8 @@
@@ -9,7 +11,7 @@
  #include <core/output.h>
  #include <core/pixelgrid.h>
  #include <core/rendertarget.h>
-@@ -66,8 +68,9 @@
+@@ -81,8 +83,9 @@ constexpr float kKvantumTooltipRadiusDip = 4.0f;
  constexpr float kPlasmaTooltipRadiusDip = 4.0f;
  constexpr float kBorderThicknessDip = 1.0f;
  constexpr float kShadowSpreadDip = 12.0f;
@@ -20,7 +22,7 @@
  // These peaks are visual calibration values, not extracted DWM constants.
  constexpr float kActiveShadowPeakAlpha = 0.22f;
  constexpr float kInactiveShadowPeakAlpha = 0.12f;
-@@ -1713,9 +1716,9 @@
+@@ -1840,9 +1843,9 @@ QVector4D WindowsModernCornersEffect::computeTargetRadiiDip(const KWin::EffectWi
      return QVector4D(baseRadius, baseRadius, baseRadius, baseRadius);
  }
 
@@ -32,7 +34,7 @@
          return false;
      }
      if (const KWin::Window *kw = w->window()) {
-@@ -1723,6 +1726,11 @@
+@@ -1850,6 +1853,11 @@ bool WindowsModernCornersEffect::needsFramelessAnalyticalShadow(const KWin::Effe
              return false;
          }
      }
@@ -44,7 +46,7 @@
      if (hasClientSideBufferMargin(w)) {
          return false;
      }
-@@ -1739,9 +1747,13 @@
+@@ -1866,9 +1874,13 @@ bool WindowsModernCornersEffect::needsFramelessAnalyticalShadow(const KWin::Effe
      return !hasExteriorMargin;
  }
 
@@ -59,7 +61,7 @@
      const bool isMenu = !w->isTooltip()
          && m_popups.contains(const_cast<KWin::EffectWindow *>(w));
      const double pad = double(isMenu ? kMenuShadowSpreadDip : kShadowSpreadDip) + 2.0;
-@@ -1818,19 +1830,33 @@
+@@ -1948,19 +1960,33 @@ void WindowsModernCornersEffect::syncWindowState(KWin::EffectWindow *w, bool imm
          }
      }
 
@@ -98,7 +100,7 @@
          && m_transparencyEnabled && m_blurEnabled;
      if (wantForceBlur) {
          w->setData(KWin::WindowForceBlurRole, QVariant(true));
-@@ -1840,8 +1866,9 @@
+@@ -1970,8 +1996,9 @@ void WindowsModernCornersEffect::syncWindowState(KWin::EffectWindow *w, bool imm
          state.forceBlurOverridden = false;
      }
 
@@ -110,7 +112,7 @@
      }
  }
 
-@@ -1851,6 +1878,7 @@
+@@ -1981,6 +2008,7 @@ void WindowsModernCornersEffect::releaseWindowState(KWin::EffectWindow *w)
      if (it == m_windows.end()) {
          return;
      }
@@ -118,7 +120,7 @@
      if (it->redirected && w) {
          unredirect(w);
          it->redirected = false;
-@@ -1865,7 +1893,7 @@
+@@ -1995,7 +2023,7 @@ void WindowsModernCornersEffect::releaseWindowState(KWin::EffectWindow *w)
          }
          it->radiusOverridden = false;
      }
@@ -127,7 +129,7 @@
          KWin::effects->addRepaint(it->lastShadowRepaintRect);
      }
  }
-@@ -1888,14 +1916,14 @@
+@@ -2018,14 +2046,14 @@ void WindowsModernCornersEffect::syncPopupState(KWin::EffectWindow *w)
      state.radiusDip = w->isTooltip() ? kKvantumTooltipRadiusDip : kNormalCornerRadiusDip;
      // A Fcitx5 theme can include a shadow in its own surface buffer, which
      // cannot be inferred from Window::shadow(). Never add a second one.
@@ -144,7 +146,7 @@
      }
 
      if (KWin::Window *kw = w->window()) {
-@@ -1980,16 +2008,24 @@
+@@ -2163,16 +2191,24 @@ void WindowsModernCornersEffect::handleWindowAdded(KWin::EffectWindow *w)
          };
 
          QList<QMetaObject::Connection> conns;
@@ -161,19 +163,19 @@
 +        auto onVisibilityChanged = [this, guardedW, isLive]() {
 +            if (!isLive()) {
 +                return;
-+            }
+             }
 +            KWin::EffectWindow *window = guardedW.data();
 +            handleWindowGeometryChanged(window);
 +            auto it = m_windows.find(window);
 +            if (it != m_windows.end() && it->hasAnalyticalShadow && window->hasDecoration()) {
 +                it->shadowNeedsRepaint = true;
 +                KWin::effects->addRepaint(analyticalShadowLogicalRect(window));
-             }
++            }
 +            refreshModalSmokeStates();
          };
 
          conns.append(connect(w, &KWin::EffectWindow::windowFullScreenChanged, this, onGeom));
-@@ -1997,14 +2033,18 @@
+@@ -2180,14 +2216,18 @@ void WindowsModernCornersEffect::handleWindowAdded(KWin::EffectWindow *w)
                               [onGeom](KWin::EffectWindow *, bool, bool) { onGeom(); }));
          conns.append(connect(w, &KWin::EffectWindow::windowFrameGeometryChanged, this,
                               [onGeom](KWin::EffectWindow *, const KWin::RectF &) { onGeom(); }));
@@ -197,7 +199,7 @@
          conns.append(connect(w, &QObject::destroyed, this, [this, w]() {
              disconnectWindowSignals(w);
          }));
-@@ -2032,7 +2072,7 @@
+@@ -2216,7 +2256,7 @@ void WindowsModernCornersEffect::handleWindowAdded(KWin::EffectWindow *w)
                                           applyPopupForceBlurRole(ew);
                                           ew->addRepaintFull();
                                           if (m_popups.contains(ew) && KWin::effects) {
@@ -206,7 +208,7 @@
                                           }
                                       }
                                   }));
-@@ -2070,7 +2110,7 @@
+@@ -2273,7 +2313,7 @@ void WindowsModernCornersEffect::handleWindowAdded(KWin::EffectWindow *w)
                      if (!pit->lastShadowRepaintRect.isEmpty()) {
                          KWin::effects->addRepaint(pit->lastShadowRepaintRect);
                      }
@@ -215,7 +217,7 @@
                  }
              }
          }
-@@ -2096,8 +2136,8 @@
+@@ -2299,8 +2339,8 @@ void WindowsModernCornersEffect::handleWindowClosed(KWin::EffectWindow *w)
              w->setData(KWin::WindowForceBlurRole, QVariant());
              it->forceBlurOverridden = false;
          }
@@ -226,7 +228,7 @@
              if (!it->lastShadowRepaintRect.isEmpty()) {
                  KWin::effects->addRepaint(it->lastShadowRepaintRect);
              }
-@@ -2111,7 +2151,7 @@
+@@ -2314,7 +2354,7 @@ void WindowsModernCornersEffect::handleWindowClosed(KWin::EffectWindow *w)
              w->setData(KWin::WindowForceBlurRole, QVariant());
          }
          if (pit->hasAnalyticalShadow && KWin::effects) {
@@ -235,7 +237,7 @@
              if (!pit->lastShadowRepaintRect.isEmpty()) {
                  KWin::effects->addRepaint(pit->lastShadowRepaintRect);
              }
-@@ -2150,9 +2190,10 @@
+@@ -2353,9 +2393,10 @@ void WindowsModernCornersEffect::handleWindowDeleted(KWin::EffectWindow *w)
      }
      auto it = m_windows.find(w);
      if (it != m_windows.end()) {
@@ -247,7 +249,7 @@
          m_windows.erase(it);
      }
      auto pit = m_popups.find(w);
-@@ -2177,8 +2218,8 @@
+@@ -2393,8 +2434,8 @@ void WindowsModernCornersEffect::handleWindowActivated(KWin::EffectWindow *activ
          const float wanted = (w == active) ? 1.0f : 0.0f;
          if (std::abs(it->targetActiveWeight - wanted) > 0.01f) {
              syncWindowState(w, false);
@@ -258,7 +260,7 @@
              } else {
                  w->addRepaintFull();
              }
-@@ -2194,7 +2235,7 @@
+@@ -2410,7 +2451,7 @@ void WindowsModernCornersEffect::handleWindowGeometryChanged(KWin::EffectWindow
      const auto prevIt = m_windows.constFind(w);
      const auto prevPop = m_popups.constFind(w);
      KWin::RectF prevShadowRect;
@@ -267,7 +269,7 @@
          prevShadowRect = prevIt->lastShadowRepaintRect;
      } else if (prevPop != m_popups.constEnd() && prevPop->hasAnalyticalShadow) {
          prevShadowRect = prevPop->lastShadowRepaintRect;
-@@ -2210,8 +2251,8 @@
+@@ -2426,8 +2467,8 @@ void WindowsModernCornersEffect::handleWindowGeometryChanged(KWin::EffectWindow
 
      const auto nextIt = m_windows.constFind(w);
      if (nextIt != m_windows.constEnd()) {
@@ -278,7 +280,7 @@
              if (curShadow != prevShadowRect) {
                  KWin::effects->addRepaint(curShadow);
              }
-@@ -2222,7 +2263,7 @@
+@@ -2438,7 +2479,7 @@ void WindowsModernCornersEffect::handleWindowGeometryChanged(KWin::EffectWindow
      }
      const auto nextPop = m_popups.constFind(w);
      if (nextPop != m_popups.constEnd() && nextPop->hasAnalyticalShadow && KWin::effects) {
@@ -287,7 +289,7 @@
          if (curShadow != prevShadowRect) {
              KWin::effects->addRepaint(curShadow);
          }
-@@ -2270,13 +2311,13 @@
+@@ -2489,13 +2530,13 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
              continue;
          }
          if (w->isDeleted()) {
@@ -304,24 +306,33 @@
                  data.paint += KWin::Region(shadowRect.toAlignedRect());
              }
              continue;
-@@ -2285,8 +2326,8 @@
-         // XWayland / Wayland clients may attach their first ARGB8888 GraphicsBuffer after
-         // windowAdded without emitting a geometry signal; reconcile shadow/border state before painting.
-         const bool liveHasCorners = !radiiAllZero(it->targetRadiiDip) || !radiiAllZero(it->currentRadiiDip);
--        const bool liveWantShadow = !w->isFullScreen() && liveHasCorners && needsFramelessAnalyticalShadow(w);
--        if (liveWantShadow != it->hasFramelessShadow) {
-+        const bool liveWantShadow = !w->isFullScreen() && liveHasCorners && needsAnalyticalShadow(w);
-+        if (liveWantShadow != it->hasAnalyticalShadow) {
-             syncWindowState(w, false);
+@@ -2505,8 +2546,8 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
+         // after windowAdded without emitting a geometry signal; skip SSD windows (already have decoration).
+         if (!w->hasDecoration()) {
+             const bool liveHasCorners = !radiiAllZero(it->targetRadiiDip) || !radiiAllZero(it->currentRadiiDip);
+-            const bool liveWantShadow = !w->isFullScreen() && liveHasCorners && needsFramelessAnalyticalShadow(w);
+-            if (liveWantShadow != it->hasFramelessShadow) {
++            const bool liveWantShadow = !w->isFullScreen() && liveHasCorners && needsAnalyticalShadow(w);
++            if (liveWantShadow != it->hasAnalyticalShadow) {
+                 syncWindowState(w, false);
+             }
          }
-
-@@ -2321,16 +2362,16 @@
-                 || std::abs(it->currentSmokeWeight - it->targetSmokeWeight) > 0.01f;
-             if (stillAnimating) {
-                 anyAnimating = true;
--                if (it->hasFramelessShadow && KWin::effects) {
+@@ -2556,7 +2597,7 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
+                     // Pure active-focus border/shadow transition: damage only the border + shadow ring
+                     // rather than re-shading the entire interior client surface.
+                     const KWin::RectF fg = w->frameGeometry();
+-                    const KWin::Rect outer = (it->hasFramelessShadow ? framelessShadowLogicalRect(w) : w->expandedGeometry()).toAlignedRect();
++                    const KWin::Rect outer = (it->hasAnalyticalShadow ? analyticalShadowLogicalRect(w) : w->expandedGeometry()).toAlignedRect();
+                     const double maxR = double(std::max({it->currentRadiiDip.x(), it->currentRadiiDip.y(),
+                                                          it->currentRadiiDip.z(), it->currentRadiiDip.w()})) + 2.0;
+                     if (fg.width() > 2.0 * maxR && fg.height() > 2.0 * maxR) {
+@@ -2565,16 +2606,16 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
+                     } else {
+                         KWin::effects->addRepaint(outer);
+                     }
+-                } else if (it->hasFramelessShadow && KWin::effects) {
 -                    KWin::effects->addRepaint(framelessShadowLogicalRect(w));
-+                if (it->hasAnalyticalShadow && KWin::effects) {
++                } else if (it->hasAnalyticalShadow && KWin::effects) {
 +                    KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
                  } else {
                      w->addRepaintFull();
@@ -336,7 +347,7 @@
              it->lastShadowRepaintRect = shadowRect;
              if (w->opacity() < 0.999 || it->lastPaintedOpacity < 0.999f) {
                  data.paint += KWin::Region(shadowRect.toAlignedRect());
-@@ -2352,7 +2393,7 @@
+@@ -2596,7 +2637,7 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
          if (pit->supersededByNewMenu) {
              if (pit->lastPaintedOpacity > 0.0f) {
                  const KWin::RectF wipeRect = pit->hasAnalyticalShadow
@@ -345,7 +356,7 @@
                      : w->frameGeometry();
                  data.paint += KWin::Region(wipeRect.toAlignedRect());
                  pit->lastPaintedOpacity = 0.0f;
-@@ -2362,7 +2403,7 @@
+@@ -2606,7 +2647,7 @@ void WindowsModernCornersEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
          if (!pit->hasAnalyticalShadow) {
              continue;
          }
@@ -354,7 +365,7 @@
          pit->lastShadowRepaintRect = shadowRect;
          if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
              data.paint += KWin::Region(shadowRect.toAlignedRect());
-@@ -2383,12 +2424,12 @@
+@@ -2657,12 +2698,12 @@ void WindowsModernCornersEffect::postPaintScreen()
      }
      for (auto it = m_windows.constBegin(); it != m_windows.constEnd(); ++it) {
          KWin::EffectWindow *w = it.key();
@@ -369,7 +380,7 @@
          }
      }
      for (auto pit = m_popups.constBegin(); pit != m_popups.constEnd(); ++pit) {
-@@ -2397,7 +2438,7 @@
+@@ -2674,7 +2715,7 @@ void WindowsModernCornersEffect::postPaintScreen()
              continue;
          }
          if (w->isDeleted() || w->opacity() < 0.999 || pit->lastPaintedOpacity < 0.999f) {
@@ -377,8 +388,8 @@
 +            KWin::effects->addRepaint(analyticalShadowLogicalRect(w));
          }
      }
- }
-@@ -2415,7 +2456,7 @@
+     for (auto sit = m_slidePopups.constBegin(); sit != m_slidePopups.constEnd(); ++sit) {
+@@ -2700,7 +2741,7 @@ void WindowsModernCornersEffect::prePaintWindow(KWin::RenderView *view,
      auto it = m_windows.constFind(w);
      if (it != m_windows.constEnd() && it->redirected && !radiiAllZero(it->currentRadiiDip)) {
          data.setTranslucent();
@@ -387,7 +398,7 @@
              data.setTransformed();
          }
      } else {
-@@ -3215,9 +3256,16 @@
+@@ -3669,9 +3710,16 @@ bool WindowsModernCornersEffect::drawWindowImpl(
          + (kActiveShadowPeakAlpha - kInactiveShadowPeakAlpha) * activeT;
      const float shadowSpreadPx = float(kShadowSpreadDip * scale);
 
@@ -407,7 +418,7 @@
          const QRectF quadLocalScaled(-padPx,
                                       -(padPx - offYPx),
                                       double(frameW) + 2.0 * padPx,
-@@ -3235,7 +3283,8 @@
+@@ -3689,7 +3737,8 @@ bool WindowsModernCornersEffect::drawWindowImpl(
              0.5f * frameW,
              0.5f * frameH);
          su.cornerRadiusPx = radiusPx;
@@ -417,7 +428,7 @@
          su.windowOpacity = float(w->opacity() * data.opacity());
 
          m_shaders->drawFramelessShadow(quadLocalScaled, su, renderTarget.colorDescription(), scissorRegion, clip);
-@@ -3248,12 +3297,8 @@
+@@ -3702,12 +3751,8 @@ bool WindowsModernCornersEffect::drawWindowImpl(
      wu.borderThicknessPx = radiiAllZero(radiusPx) ? 0.0f : float(std::max(1.0, double(kBorderThicknessDip) * scale));
      wu.shadowSpreadPx = shadowSpreadPx;
      wu.shadowPeakAlpha = shadowPeak;
@@ -432,9 +443,11 @@
      }
      wu.smokeAlpha = smokeT * kSmokeDimPeakAlpha;
 
+diff --git a/cornerseffect.h b/cornerseffect.h
+index c71188a..47ebc06 100644
 --- a/cornerseffect.h
 +++ b/cornerseffect.h
-@@ -38,6 +38,7 @@
+@@ -38,6 +38,7 @@ class QQuickItem;
  namespace KWin
  {
  class GLFramebuffer;
@@ -442,7 +455,7 @@
  class GLTexture;
  }
 
-@@ -55,7 +56,9 @@
+@@ -57,7 +58,9 @@ struct TrackedWindowState {
      bool redirected = false;
      bool radiusOverridden = false;
      bool forceBlurOverridden = false;
@@ -453,7 +466,7 @@
      bool initialized = false;
      KWin::BorderRadius savedBorderRadius;
      KWin::RectF lastShadowRepaintRect;
-@@ -175,8 +178,8 @@
+@@ -181,8 +184,8 @@ private:
      void applyPopupForceBlurRole(KWin::EffectWindow *w) const;
 
      QVector4D computeTargetRadiiDip(const KWin::EffectWindow *w) const;
@@ -464,9 +477,11 @@
 
      void syncWindowState(KWin::EffectWindow *w, bool immediate = false);
      void releaseWindowState(KWin::EffectWindow *w);
+diff --git a/cornersshader.cpp b/cornersshader.cpp
+index 3e38f48..13ddca6 100644
 --- a/cornersshader.cpp
 +++ b/cornersshader.cpp
-@@ -46,23 +46,6 @@
+@@ -54,23 +54,6 @@ in vec2 position0;
 
  out vec4 fragColor;
 
@@ -490,7 +505,7 @@
  // Exact two-segment piecewise-linear falloff matching window-frames.py's Aurorae
  // <linearGradient> (t=0 -> 1.0, t=0.45 -> 0.30, t=1.0 -> 0.0).
  float auroraeShadowFalloff(float t)
-@@ -121,13 +104,12 @@
+@@ -135,13 +118,12 @@ void main(void)
              || position0.x > u_frameSize.x
              || position0.y > u_frameSize.y;
          if (u_shadowParams.z > 0.5 && u_shadowParams.z < 1.5) {
@@ -510,7 +525,7 @@
          } else if (u_shadowParams.z >= 1.5) {
              if (outsideFrame || texNits.a < 0.75) {
                  shadowNits = texNits;
-@@ -167,6 +149,7 @@
+@@ -180,6 +162,7 @@ uniform vec4 modulation;
  uniform vec4 u_shadowFrameBox;
  uniform vec4 u_shadowRadius;
  uniform vec3 u_shadowParams;
@@ -518,7 +533,7 @@
 
  in vec2 position0;
  out vec4 fragColor;
-@@ -179,6 +162,14 @@
+@@ -192,6 +175,14 @@ float auroraeShadowFalloff(float t)
      return mix(0.30, 0.0, (t - 0.45) / 0.55);
  }
 
@@ -533,7 +548,7 @@
  void main(void)
  {
      vec2 center = u_shadowFrameBox.xy;
-@@ -196,7 +187,19 @@
+@@ -209,7 +200,19 @@ void main(void)
      vec2 shadowCenter = center + vec2(0.0, u_shadowParams.z);
      float dShadow = sdfRoundedBox(position0, shadowCenter, halfExtents, u_shadowRadius);
      float t = clamp(max(dShadow, 0.0) / max(u_shadowParams.x, 1.0), 0.0, 1.0);
@@ -554,7 +569,7 @@
 
      vec4 result = vec4(0.0, 0.0, 0.0, alpha) * modulation;
      result = encodingToNits(result, sourceNamedTransferFunction, sourceTransferFunctionParams.x, sourceTransferFunctionParams.y);
-@@ -341,6 +344,7 @@
+@@ -360,6 +363,7 @@ CornersShaderManager::CornersShaderManager()
          m_shadowLocFrameBox = m_shadowShader->uniformLocation("u_shadowFrameBox");
          m_shadowLocRadius = m_shadowShader->uniformLocation("u_shadowRadius");
          m_shadowLocParams = m_shadowShader->uniformLocation("u_shadowParams");
@@ -562,7 +577,7 @@
      }
 
      m_acrylicShader = mgr->generateCustomShader(
-@@ -449,6 +453,7 @@
+@@ -468,6 +472,7 @@ void CornersShaderManager::drawFramelessShadow(
      m_shadowShader->setUniform(m_shadowLocFrameBox, u.frameCenterAndHalfExtentsPx);
      m_shadowShader->setUniform(m_shadowLocRadius, u.cornerRadiusPx);
      m_shadowShader->setUniform(m_shadowLocParams, u.shadowParams);
@@ -570,9 +585,11 @@
 
      vbo->reset();
      vbo->setVertices(verts);
+diff --git a/cornersshader.h b/cornersshader.h
+index 1575be7..d6dc2ad 100644
 --- a/cornersshader.h
 +++ b/cornersshader.h
-@@ -45,6 +45,7 @@
+@@ -45,6 +45,7 @@ struct FramelessShadowUniforms {
      QVector4D frameCenterAndHalfExtentsPx; // (cx, cy, halfW, halfH) in scaled render space
      QVector4D cornerRadiusPx;              // (topLeft, topRight, bottomLeft, bottomRight)
      QVector3D shadowParams;                // (spreadPx, peakAlpha, offsetYPx)
@@ -580,7 +597,7 @@
      float windowOpacity = 1.0f;
  };
 
-@@ -101,6 +102,7 @@
+@@ -101,6 +102,7 @@ private:
      int m_shadowLocFrameBox = -1;
      int m_shadowLocRadius = -1;
      int m_shadowLocParams = -1;

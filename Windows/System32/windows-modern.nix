@@ -31,20 +31,21 @@
     else null;
 
   patchIconTheme = ''
-    iconTheme="$out/share/icons/windows-modern"
-    substituteInPlace "$iconTheme/index.theme" \
-      --replace-fail 'Inherits=breeze,hicolor' 'Inherits=breeze,Adwaita,hicolor'
+    for iconTheme in "$out/share/icons/windows-modern" "$out/share/icons/windows-modern-light"; do
+      substituteInPlace "$iconTheme/index.theme" \
+        --replace-fail 'breeze,hicolor' 'breeze,Adwaita,hicolor'
 
-    # Dolphin looks up the directory MIME icon before the generic folder icon.
-    if [ -f "$iconTheme/places/folder.svg" ] && [ ! -e "$iconTheme/mimetypes/inode-directory.svg" ]; then
-      mkdir -p "$iconTheme/mimetypes"
-      ln -s ../places/folder.svg "$iconTheme/mimetypes/inode-directory.svg"
-    fi
+      # Dolphin looks up the directory MIME icon before the generic folder icon.
+      if [ -f "$iconTheme/places/folder.svg" ] && [ ! -e "$iconTheme/mimetypes/inode-directory.svg" ]; then
+        mkdir -p "$iconTheme/mimetypes"
+        ln -s ../places/folder.svg "$iconTheme/mimetypes/inode-directory.svg"
+      fi
 
-    # Older System Monitor pages use the Homerun launcher icon.
-    if [ -f "$iconTheme/actions/applications-all-symbolic.svg" ] && [ ! -e "$iconTheme/actions/homerun.svg" ]; then
-      ln -s applications-all-symbolic.svg "$iconTheme/actions/homerun.svg"
-    fi
+      # Older System Monitor pages use the Homerun launcher icon.
+      if [ -f "$iconTheme/actions/applications-all-symbolic.svg" ] && [ ! -e "$iconTheme/actions/homerun.svg" ]; then
+        ln -s applications-all-symbolic.svg "$iconTheme/actions/homerun.svg"
+      fi
+    done
   '';
 
   privateAssetsPkg =
@@ -105,32 +106,6 @@
         done
       '';
   });
-
-  konsoleLauncher = lib.optional cfg.apps.konsole.enable (
-    let
-      konsolePkg = import "${themeRepo}/nix/konsole-chrome.nix" {
-        nixpkgsPath = pkgs.path;
-        konsoleVersion = pkgs.kdePackages.konsole.version;
-      };
-    in
-      pkgs.writeShellScriptBin "windows-modern-konsole" ''
-        export WM_KONSOLE_CHROME=1
-        exec ${konsolePkg}/bin/konsole --separate --hide-menubar --hide-toolbars --show-tabbar "$@"
-      ''
-  );
-
-  dolphinLauncher = lib.optional cfg.apps.dolphin.enable (
-    let
-      dolphinPkg = import "${themeRepo}/nix/dolphin-chrome.nix" {
-        nixpkgsPath = pkgs.path;
-        dolphinVersion = pkgs.kdePackages.dolphin.version;
-      };
-    in
-      pkgs.writeShellScriptBin "windows-modern-dolphin" ''
-        export WM_EXPLORER_CHROME=1
-        exec ${dolphinPkg}/bin/dolphin --new-window "$@"
-      ''
-  );
 
   installFonts = cfg.privateAssets.enable && cfg.privateAssets.installFonts;
   installCursors = cfg.privateAssets.enable && cfg.privateAssets.installCursors;
@@ -777,24 +752,7 @@
     rm -rf "$backup_dir" "$state_file" "$shortcut_backup"
   '';
 in {
-  options.windowsModern = let
-    base = import "${themeRepo}/nix/options.nix" {
-      inherit lib;
-      isNixOS = true;
-    };
-  in
-    base
-    // {
-      boot =
-        base.boot
-        // {
-          plymouth =
-            base.boot.plymouth
-            // {
-              enable = base.boot.plymouth.enable // {default = true;};
-            };
-        };
-    };
+  options.windowsModern = import "${themeRepo}/nix/options.nix" {inherit lib;};
 
   config = lib.mkMerge [
     (lib.mkIf cfg.enable {
@@ -818,9 +776,7 @@ in {
           windowsModernApply
         ]
         ++ lib.optional cfg.roundedCorners.enable roundedCornersPkg
-        ++ lib.optional cfg.privateAssets.enable privateAssetsPkg
-        ++ konsoleLauncher
-        ++ dolphinLauncher;
+        ++ lib.optional cfg.privateAssets.enable privateAssetsPkg;
 
       environment.pathsToLink = [
         "/share/plasma"
@@ -846,12 +802,6 @@ in {
 
       services.displayManager.sddm.settings.Theme = lib.mkIf installCursors {
         CursorTheme = lib.mkDefault "Windows-Modern-26H2";
-      };
-
-      boot.plymouth = lib.mkIf cfg.boot.plymouth.enable {
-        enable = lib.mkDefault true;
-        theme = lib.mkDefault "windows-modern";
-        themePackages = [wmPkgs.plymouth];
       };
 
       systemd.user.services.windows-modern-sync = {

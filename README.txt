@@ -10,6 +10,12 @@ By the way, you can take it and needn't let me know.
 And I didn't make all into declarative. YOU MAY GET 
 DIFFERENT RESULT.
 
+维护入口
+    系统 rins      flake.nix → Windows/System32/default.nix
+    用户 mirin     flake.nix → Users/mirin/home.nix → Users/mirin/AppData/default.nix
+    按任务查找配置、验证改动和排查故障，见 docs/maintenance.md。
+    系统和 Home Manager 独立构建、独立激活。
+
 Todo list:
     [x] C 语言环境搭建 注：虚拟机然后 SSH 进去搞的
     [] 学习 C 语言 flag：真的要完成 X_X

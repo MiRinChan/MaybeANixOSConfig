@@ -21,7 +21,10 @@
       # Allow mirin to specify additional substituters through flake config or
       # command-line options.
       trusted-users = ["mirin"];
+      trusted-substituters = ["http://127.0.0.1:17891"];
       substituters = lib.mkForce [
+        "http://127.0.0.1:17892/forge?priority=25"
+        "http://127.0.0.1:17891?priority=60"
         "https://cache.numtide.com"
         "https://cache.nixos.org"
         "https://nix-community.cachix.org"
@@ -31,6 +34,8 @@
         # "https://cache.garnix.io"
       ];
       trusted-public-keys = [
+        "forge:rZb17hNG3vU9972ZaInGonALfz1rgMzzU90fYFbis90="
+        "mirin-gce-1:imO6DYd6iJf7M0Zz6H5D7Hk4U1A1BZbDIAEN5egai8c="
         "nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs="
         "niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g="
         "winapps.cachix.org-1:HI82jWrXZsQRar/PChgIx1unmuEsiQMQq+zt05CD36g="

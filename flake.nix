@@ -80,16 +80,33 @@
     repoRoot = ./.;
     forAllSystems = nixpkgs.lib.genAttrs ["x86_64-linux"];
   in {
+    lib.mkCefRuntime = {
+      pkgs,
+      sdk,
+    }:
+      assert pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+        pkgs.callPackage (repoRoot + "/Program Files/Packages/cef-runtime.nix") {inherit sdk;};
+    lib.mkCefSDK = {
+      pkgs,
+      version,
+      sha256,
+    }:
+      assert pkgs.stdenv.hostPlatform.system == "x86_64-linux";
+        pkgs.callPackage (repoRoot + "/Program Files/Packages/cef-sdk.nix") {inherit version sha256;};
     packages = forAllSystems (system:
       import (repoRoot + "/Program Files/Packages") (import nixpkgs {
         inherit system;
         config.allowUnfree = true;
       }));
     formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.alejandra);
-    # `nix flake check` builds both configurations and checks the Nix style.
+    # Build both configurations and test scripts without activating the host.
     checks = forAllSystems (system: {
       rins = self.nixosConfigurations.rins.config.system.build.toplevel;
       mirin = self.homeConfigurations.mirin.activationPackage;
+      configuration-tests = import (repoRoot + "/Program Files/Scripts/configuration-tests.nix") {
+        inherit repoRoot;
+        host = self.nixosConfigurations.rins;
+      };
       nix-style = with nixpkgs.legacyPackages.${system};
         runCommand "nix-style" {} ''
           ${alejandra}/bin/alejandra --check --quiet ${self}

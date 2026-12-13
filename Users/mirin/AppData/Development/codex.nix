@@ -98,7 +98,6 @@ in {
       exec ${codex}/bin/codex -c "forced_chatgpt_workspace_id = \"6e207cf8-4441-4749-a966-3178e8023767\"" "$@"
     ''))
     configSync
-    pkgs.mcp-nixos
     pkgs.mcp-server-git
   ];
 }

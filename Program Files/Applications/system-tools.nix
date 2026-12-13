@@ -3,24 +3,20 @@
     msedit # MS-DOS Editor
     screen # Screen
     kdePackages.ksvg # Require by SDDM
-    alejandra # Code formater
-    plymouth # Prettier startup
+    alejandra
     eza # Prettier ls
     kdePackages.kgpg # kGpg
     kdePackages.kleopatra # kleopatra
     flatpak-builder # Flatpak builder
-    appstream # Software metadata handling library, proride CLI
+    appstream
     # Upstream already supplies the LV2 plugin paths.
     easyeffects
-    qpwgraph # Graphic PipeWire Configer
+    qpwgraph # PipeWire patchbay
     alsa-utils # provide CLI
-    devenv # provide code envireoment
+    devenv
     kdePackages.filelight # Quickly visualize your disk space usage
-    # KDE/desktop accessibility tools. Installed only; services and autostart stay manual.
+    # Plasma already supplies Qt Virtual Keyboard, Orca and Speech Dispatcher.
     maliit-keyboard # Wayland virtual keyboard
-    kdePackages.qtvirtualkeyboard # Qt virtual keyboard plugin
-    orca # Screen reader
-    speechd # Speech Dispatcher
     espeak # Speech synthesizer
     kdePackages.kmag # Screen magnifier
     kdePackages.kmouth # Type-and-say front end for speech synthesizers
@@ -29,8 +25,8 @@
     gparted # provide a gui for parted
     sbctl # For debugging and troubleshooting Secure Boot.
     libarchive # provide bsdcat bsdcpio bsdtar bsdunzip
-    jq # provide a json proceessor
-    qemu # qemu
+    jq
+    qemu
     klassy # KWin decoration/style plugin must be visible to the Plasma session.
     kde-rounded-corners # Rounded
     ntfs3g # NTFS
@@ -41,14 +37,12 @@
     cmake
     gcc
     gdb
-    nh # seem also programs.nh
     lpac
     android-tools
     papirus-icon-theme
-    kdePackages.breeze-icons
     adwaita-icon-theme
     iloader
-    # 0.11.0 with FFmpeg 9 currently fails to compile against its changed Vulkan API.
+    # Waypipe 0.11.0 fails to build against the FFmpeg 9 Vulkan API.
     master.waypipe
     tmux
     bun

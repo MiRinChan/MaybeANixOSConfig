@@ -1,186 +1,81 @@
-# Agent Instructions — NixOS Configuration (`rins` / `mirin`)
+# 在这台电脑上维护Nix配置
 
-## Scope & Design Principles
+这个仓库同时管理`rins`的NixOS系统和`mirin`的独立Home Manager环境。两者共用[flake.nix](flake.nix)和[flake.lock](flake.lock)，分别构建、分别激活。系统切换不会激活用户配置。
 
-This repository declares NixOS host `rins` (`x86_64-linux`) and the standalone
-Home Manager configuration for user `mirin`.
+## 开始工作
 
-- **Layout & language**: Uses Windows-inspired top-level directory names
-  (`Windows/`, `Program Files/`, `ProgramData/`, `Users/mirin/`) and a mix of
-  Chinese and English comments. Keep the single-host, single-user architecture
-  unless explicitly asked to generalize it.
-- **Explicit module graph**: Do not reintroduce `modules/nixos`,
-  `modules/home-manager`, root `pkgs`, or root `overlays` abstractions. All
-  imports are explicit.
-- **Declared vs. live state**: This repository is authoritative only for
-  declared configuration. Do not assume it captures every piece of live machine
-  state, KDE Plasma state, or mutable local tool state (such as `~/.codex` or
-  `~/.gemini`).
-- **Path handling**: Quote shell paths that contain spaces (for example
-  `"Program Files/default.nix"`) and compose Nix paths from `repoRoot` (for
-  example `repoRoot + "/Program Files"`).
+1. 在仓库根目录运行`git status --short --branch`和`git diff --cached --stat`。只查看与任务有关的差异。其他会话可能正在修改同一文件，写入前重新核对目标片段，保留无关改动和现有暂存区。
+2. 从下表选择入口，沿`imports`和`callPackage`找到实际定义。先读目标模块、它引用的脚本和对应测试。查询上游选项或软件包时优先使用`mcp-nixos`，再用本仓库锁定的输入和overlay核实。
+3. 排查运行故障时，先记录可复测的现象。系统服务用`systemctl`和`journalctl -b`，用户服务加`--user`。区分工作树、已构建产物和当前运行版本。磁盘清理前先测`df -h / /home /nix /boot`，核实用途和授权范围。
 
-## Environment & Tooling
+## 去哪里改
 
-Before running commands that depend on project inputs, inspect `flake.nix`,
-`flake.lock`, this file, and the target modules. Read-only Git and file
-inspection commands may run directly.
+| 任务 | 入口 | 判断依据 |
+| --- | --- | --- |
+| 系统启动、硬件、网络、内存、桌面 | [Windows/System32/default.nix](Windows/System32/default.nix) | 从这里追踪主机模块、字体、显卡驱动和系统应用。 |
+| 系统软件和后台服务 | [Program Files/default.nix](Program%20Files/default.nix) | 面向整台机器的程序放在`Applications/`，常驻服务和网络策略放在`Services/`。 |
+| 用户软件、终端和开发工具 | [Users/mirin/home.nix](Users/mirin/home.nix) → [AppData/default.nix](Users/mirin/AppData/default.nix) | 先看用户overlay和会话变量，再看各应用的设置、包装脚本及用户服务。 |
+| 自定义软件包和版本选择 | [Packages/default.nix](Program%20Files/Packages/default.nix)、[Overlays/default.nix](Program%20Files/Overlays/default.nix) | 追踪最终消费者使用的包集。系统、用户和独立包输出可能选用不同版本。 |
+| 跨模块故障 | [维护指南](docs/maintenance.md) | 按症状查找主题、云盘、路由和索引的相关文件及诊断命令。 |
 
-- **MCP integration**: `mcp-nixos` (`nixos` MCP server) is configured for Codex
-  (`/etc/codex/config.toml` and `programs.mcp`) as well as `agy` and Antigravity
-  (`~/.gemini/config/mcp_config.json`, kept updated via Home Manager
-  activation). Use `mcp-nixos` to query upstream NixOS/Home Manager options and
-  package metadata, and verify final behavior against this repository's pinned
-  `flake.lock` and overlays.
-- **Evaluation, formatting, and validation builds**:
+保持单主机、单用户结构。新增模块在最近的入口显式导入。就近使用相对路径，跨顶层目录使用`repoRoot + "/Program Files/…"`。Shell命令中给含空格的路径加引号。
+
+把经常一起修改的设置放在一起。独立脚本、原生配置和测试可以拆到旁边，保留清晰的调用入口。注释说明约束、故障原因和移除补丁的条件。避免重复维护软件清单、版本号和行数。去重前后比较实际包路径，保留有意区分的版本、包装器和安装范围。
+
+## 变更边界
+
+默认只改仓库并构建验证。仅在用户明确要求时切换系统、激活Home Manager、重启电脑或推送提交。本机的`rebuild`会切换系统并重启Plasma Shell，验证构建时不要用它。运行云端构建、创建计费实例、发布产物或清除个人数据前，确认这些动作在用户授权范围内。
+
+涉及下列行为时，除非任务明确要求改变，否则保留原有行为。
+
+- **启动和认证**　保持内核参数顺序、Lanzaboote密钥目录、Btrfs子卷、`cryptroot`的FIDO2解锁、NVIDIA开放内核模块和禁用睡眠的策略。PAM U2F仅用于`kde`、`sudo`和`login`。不要顺手重新生成硬件配置。
+- **网络和虚拟机**　一起检查[主机防火墙](Windows/System32/networking.nix)和[策略路由](Program%20Files/Services/network-routing.nix)。保留运行时防火墙表、反向路径检查例外、双物理网卡、NTP专用路由和虚拟机出口限制。测试覆盖Throne TUN与Tailscale出口节点的四种开关组合。主机路由查询无法证明来宾流量已隔离。
+- **存储和维护**　虚拟机共享`/nix/store`时，保留[维护保护条件](Windows/System32/services.nix)，不要手动绕过它执行GC或优化。保留[VeraCrypt服务](Program%20Files/Services/veracrypt-hhd.nix)在重配置时不中断挂载的设置。云盘异常时先检查挂载点、缓存和待上传文件，避免覆盖本地文件或重建缓存镜像。
+- **桌面和音频**　保持Plasma 6、SDDM Wayland和现有PipeWire、WirePlumber、JACK及USB DAC配置。主题备份和恢复用临时目录验证。不要直接改写用户的KDE配置、清空索引或引入桌面迁移模块。
+- **公开接口**　从当前flake读取包、overlay和库函数。新增、删除或改名须有明确任务依据。更新依赖时限定目标输入，复核锁文件变化和本地补丁。
+
+## 密钥与加密文件
+
+[系统密钥声明](Windows/System32/secrets.nix)和[用户密钥声明](Users/mirin/AppData/Secrets.nix)使用不同的age身份。先确认消费者、所有者和权限。系统的`ProgramData/SOPS/system.json`封装一份二进制密钥文件，用户的`ProgramData/SOPS/mirin.yaml`按名称保存密文。
+
+- 消费者在运行时读取`config.sops.secrets.<name>.path`。不要把明文、私钥或令牌写入Nix表达式、命令参数、日志、Git或Nix store。`.sops.yaml`只放公钥接收者及匹配规则。
+- 必须处理明文时，在仓库外使用权限为`0700`的临时目录，完成加密后立即清除临时明文。不要创建空占位文件。
+- 用`sops filestatus`核对加密状态，再用对应身份将解密输出重定向到`/dev/null`。检查生成服务引用的路径和权限，报告中只列文件名和验证结果。
+
+## 如何验证
+
+从仓库根目录运行。下面的命令不会激活配置，也不会覆盖已有的`result`链接。修改Nix文件后，先把示例路径替换为实际文件。多个文件逐个做语法检查。
 
 ```sh
-nix fmt -- path/to/changed.nix
-deadnix --fail --exclude Windows/System32/hardware-configuration.nix -- .
-nix flake show
-nix flake check
-nix eval .#nixosConfigurations.rins.config.system.build.toplevel.drvPath
-nixos-rebuild build --flake .#rins
-nix eval .#homeConfigurations.mirin.activationPackage.drvPath
-nix build .#homeConfigurations.mirin.activationPackage --no-link
-nix build .#<package> --no-link
+file="Program Files/Services/tailscale.nix"
+nix fmt -- "$file"
+deadnix --fail --exclude Windows/System32/hardware-configuration.nix -- "$file"
+nix-instantiate --parse "$file" >/dev/null
+git diff --check
 ```
 
-- **Build-only rule**: `nixos-rebuild build` and Home Manager builds are
-  validation only. **Never** run `nixos-rebuild switch`, `nh os switch`, or
-  `home-manager switch` unless the user explicitly asks. Home Manager is
-  standalone and is **not** activated by a NixOS system rebuild.
+Git工作树中的新文件需要纳入flake求值。只对本次新增且应入库的文件使用`git add -N -- "路径"`。不要批量暂存。
 
-## Directory Responsibilities
-
-| Path | Responsibility |
+| 改动 | 最低验证 |
 | --- | --- |
-| `flake.nix` | Flake inputs, `packages`/`overlays`/`formatter`/`checks` outputs, and `rins` + `mirin` entrypoints |
-| `Program Files/default.nix` | Aggregation of system-level application and service modules |
-| `Program Files/Applications/` | System apps and runtimes: Codex system/udev/nix-ld glue (`codex.nix`), FHS + `nix-ld` (`fhs.nix`), OpenRGB + Solaar (`openrgb.nix`), Steam + Gamescope + CUDA Sunshine (`steam.nix`), CLI/desktop/accessibility tools + `nh`/GPG/SSH (`system-tools.nix`), and QEMU/KVM + custom Win11 virgl/PAT + rootless Btrfs Docker + WinApps (`virtualization.nix`) |
-| `Program Files/Services/` | System services and routing: Mosh/usbmuxd/pcscd/udisks2 (`device-integration.nix`), Throne TUN + Tailscale + NTP Wi-Fi + VM cgroup kill-switch routing (`network-routing.nix`), and VeraCrypt HDD auto-mount at `/home/mirin/.HHD` (`veracrypt-hhd.nix`) |
-| `Program Files/Scripts/` | Service scripts and unit tests (`vm-cgroup-nft-sync.py`, `test-vm-cgroup-nft-sync.py`) |
-| `Program Files/Packages/` | Public custom derivations (`gallant-terminal-nerd`, `openai-sans`, `scrcpy3`, `tsuyaku`, `dsh`) plus internal packages and patches (`signon-plugin-oauth2`, `signon-ui`, `win11-virt/`) |
-| `Program Files/Overlays/` | Public overlays (`additions`, `llm-agents`, `modifications`, `master-packages`, `unstable-packages`, `stable-packages`, `d209-packages`, `cached-librewolf`) |
-| `ProgramData/SOPS/` | Encrypted SOPS secret documents (`system.json` for host root secrets, `mirin.yaml` for user secrets); never plaintext or empty placeholders |
-| `Windows/System32/default.nix` | NixOS system module aggregation only |
-| `Windows/System32/configuration.nix` | System overlays, Windows 11 KDE theme, and `system.stateVersion` (`24.05`) |
-| `Windows/System32/windows-modern.nix` | Declarative `windowsModern` switch for `Windows-11-KDE-Theme` and Plasma session sync |
-| `Windows/System32/boot.nix` | `linux_xanmod_latest` kernel, Lanzaboote Secure Boot (`/var/lib/sbctl`), EFI, Plymouth, `v4l2loopback`, and kernel parameters |
-| `Windows/System32/networking.nix` | Hostname `rins`, NetworkManager, non-flushing `nftables`, firewall ports, `virbr0` trust, `throne-tun` RPF rule, and disabled `wait-online` |
-| `Windows/System32/nix.nix` | Nix daemon resource caps, `max-jobs = 1` / `cores = 8`, `ccache`, pinned registries/`nixPath`, substituters, and store optimisation |
-| `Windows/System32/desktop.nix` | KDE Plasma 6, SDDM Wayland, `NIXOS_OZONE_WL = "1"`, XDG portals, and `dconf` |
-| `Windows/System32/services.nix` | Flatpak Wayland overrides, `kde-baloo` memory cap, VM-shared `/nix/store` GC/optimise guard, `user@1000` `LimitNOFILE`, and WebHID udev rules |
-| `Windows/System32/accounts.nix` | `mirin` user account, supplementary groups, zsh login shell, and Steam scaling env |
-| `Windows/System32/authentication.nix` | Initrd FIDO2 LUKS unlock (`cryptroot`) and PAM U2F (`kde`, `sudo`, `login`) |
-| `Windows/System32/audio.nix` | PipeWire (up to 384 kHz), WirePlumber (`MOONDROP Dawn Pro` USB DAC rule), JACK, and `rtkit` |
-| `Windows/System32/localization.nix` | `Asia/Shanghai`, `en_US.UTF-8`/`zh_CN.UTF-8` locales, Fcitx5 Wayland, and Chrony (`wlp0s20f3`) |
-| `Windows/System32/secrets.nix` | System `sops-nix` age key (`/var/lib/sops-nix/key.txt`), systemd secret activation, and `veracrypt-hhd-keyfile` declaration |
-| `Windows/System32/hardware-configuration.nix` | Generated hardware scan, LUKS `cryptroot`, Btrfs subvolumes (`/`, `/home`, `/nix`), and `/boot` ESP |
-| `Windows/Fonts/default.nix` | Desktop/CJK/Nerd fonts, fontconfig defaults, and early-boot `gallant` console font |
-| `Windows/DRIVER/nvidia.nix` | NVIDIA open kernel module (`nvidiaPackages.latest`), modesetting/powerManagement, and disabled suspend/hybrid-sleep targets |
-| `Users/mirin/home.nix` | Standalone Home Manager entrypoint, user overlays (including patched KDE `signon-*`), session variables, and `home.stateVersion` (`24.05`) |
-| `Users/mirin/AppData/` | User modules: `Applications.nix` (apps, `udiskie`, `rclone-icloud`, `antigravity-hub`, `antigravity-cli`), `Desktop.nix`, `Gaming.nix`, `Graphics.nix`, `Secrets.nix`, `Development/` (`antigravity.nix`, `codex.nix`, `git.nix`, `toolchains.nix`), `Terminal/` (`shell.nix`, `tmux.nix`), `Media/`, and `Assets/Wallpapers/` |
+| 仅文档 | 核对引用路径、命令和链接，运行`git diff --check`。 |
+| NixOS | `nix eval .#nixosConfigurations.rins.config.system.build.toplevel.drvPath`，再运行`nix build .#nixosConfigurations.rins.config.system.build.toplevel --no-link`。 |
+| Home Manager | `nix eval .#homeConfigurations.mirin.activationPackage.drvPath`，再运行`nix build .#homeConfigurations.mirin.activationPackage --no-link`。 |
+| 自定义包或overlay | 构建实际受影响的包和消费者。公开包可用`nix build .#scrcpy3 --no-link`作为示例。 |
+| 服务脚本、主题、云盘或路由 | 运行对应测试和`nix build .#checks.x86_64-linux.configuration-tests --no-link -L`，检查生成的服务、依赖顺序与脚本。 |
+| flake输入、输出或跨模块调整 | 运行`nix flake show`和`nix flake check`。检查输出名称、`flake.lock`差异、旧路径引用和新文件是否可见。 |
 
-## Behavioral Invariants
+[配置回归测试](Program%20Files/Scripts/configuration-tests.nix)在沙箱内检查主题脚本、备份恢复、云盘挂载点保护、虚拟机控制组和Tailscale启动顺序。它无法验证真实网络、设备、登录体验或重启耗时。遇到失败，保留具体命令和错误，区分配置错误与网络、权限、缓存或硬件阻塞。
 
-Do not alter these behaviors unless the user explicitly asks:
+## 提交与交付
 
-- **Boot, storage, & power**: Preserve kernel parameter order, Lanzaboote
-  `/var/lib/sbctl` settings, Btrfs subvolumes, LUKS `cryptroot` FIDO2 unlock,
-  the NVIDIA open driver configuration, and disabled suspend/hybrid-sleep
-  targets.
-- **Networking & policy routing**: Preserve `networking.nftables.flushRuleset = false`,
-  firewall rules, reverse-path filter exceptions (`throne-tun`, `wlp0s20f3`,
-  `eno1`, `virbr-win11`), Throne TUN + Tailscale exit node + LAN + NTP Wi-Fi
-  (`table 123`) policy routing (`0x2023`/`0x2024`/`0x4000` marks), the
-  `coding-vm`/`audit-vm` cgroupv2 kill-switch (`vm-cgroup-nft-sync` and LKL
-  `preCheckRuleset`), and disabled `wait-online` units.
-- **Desktop**: Keep Plasma 6 and SDDM Wayland enabled. Do not add declarative
-  Plasma migration inputs (such as `plasma-manager`) or edit/reset live KDE
-  files under `/home/mirin`.
-- **Authentication**: Preserve initrd FIDO2 auto-unlock and narrow PAM U2F
-  enablement (`kde`, `sudo`, `login` only).
-- **Audio**: Preserve PipeWire/WirePlumber/JACK sample-rate settings and the
-  `MOONDROP Dawn Pro` (`s32le` / `384000` Hz) rule.
-- **Maintenance & mounts**: Preserve the `maintenance-without-store-vm` guard on
-  `nh-clean`/`nix-gc`/`nix-optimise` (prevents store corruption while a VM
-  shares `/nix/store`) and the non-disruptive `veracrypt-hhd` unit flags
-  (`restartIfChanged = false`, `stopIfChanged = false`,
-  `X-StopOnReconfiguration = false`).
-- **Public flake interfaces**: Treat the five `packages.x86_64-linux` outputs
-  and eight `overlays` outputs as stable public interfaces. Any addition,
-  removal, or rename must be an explicit interface change.
+仅提交用户要求的范围。提交前核对实际生效的`user.signingkey`、`gpg.format`和`gpg.program`，先尝试正常签名。硬件卡上的私钥可能显示为`sec>`或`ssb>`。签名失败时不要重置卡、恢复已吊销的子密钥或全局关闭签名。只有确认当前密钥无法签名且允许降级时，才对该次提交使用`--no-gpg-sign`并说明原因。
 
-## Secret Safety (SOPS + age)
-
-- `.sops.yaml` may contain public age recipients (`*system`, `*mirin`) only.
-- **Identities**:
-  - System: `/var/lib/sops-nix/key.txt` (`root:root`, dir `0700`, file `0600`).
-  - User: `/home/mirin/.config/sops/age/keys.txt` (`mirin:users`, dir `0700`,
-    file `0600`).
-- **Encrypted documents**:
-  - `ProgramData/SOPS/system.json` is a binary-format SOPS JSON document (`data`
-    key). Re-encrypt with:
-    `sops --input-type binary --output-type json -e -i ProgramData/SOPS/system.json`
-  - `ProgramData/SOPS/mirin.yaml` is an encrypted YAML SOPS document for user
-    secrets (`Users/mirin/AppData/Secrets.nix`).
-- Never place plaintext secrets, age private keys, tokens, or decrypted
-  environment values in Nix expressions, `/nix/store`, command arguments, logs,
-  or Git history. Do not create empty placeholder secret files.
-- System and user consumers must read secrets from runtime paths
-  (`config.sops.secrets.<name>.path`), never `builtins.readFile` or Nix string
-  interpolation of secret contents.
-- When encrypting new material, stage plaintext in a `0700` temporary directory,
-  remove it immediately after encryption, and verify silent decryption to
-  `/dev/null` for each intended identity.
-
-## Validation Matrix
-
-`nix flake check` builds both `rins` and `mirin` and runs `nix-style`
-(`alejandra --check` + `deadnix --fail`). Match validation depth to the scope of
-your edits:
-
-| Change | Minimum validation |
-| --- | --- |
-| Any Nix edit | `nix fmt -- <files>`, `deadnix --fail --exclude Windows/System32/hardware-configuration.nix -- <files>`, `nix-instantiate --parse <files>`, `git diff --check` |
-| Flake inputs/outputs | `nix flake show`, `nix flake check`, output-name and `flake.lock` node review |
-| NixOS module | `nix eval .#nixosConfigurations.rins.config.system.build.toplevel.drvPath` and `nixos-rebuild build --flake .#rins` |
-| Home Manager module | `nix eval .#homeConfigurations.mirin.activationPackage.drvPath` and `nix build .#homeConfigurations.mirin.activationPackage --no-link` |
-| Custom package | `nix eval .#packages.x86_64-linux.<pkg>.drvPath` and `nix build .#<pkg> --no-link` |
-| Python service script | `python3 -m unittest "Program Files/Scripts/test-vm-cgroup-nft-sync.py"` (or corresponding test suite) |
-| SOPS / secret wiring | Option eval, `sops filestatus`, silent decrypt to `/dev/null` per recipient, generated unit/path check, filename-only worktree/history scan |
-| Plasma / desktop | Verify no Plasma migration modules/options were introduced and eval Plasma 6 + SDDM Wayland enablement |
-| Path move / refactor | Search old paths and relative imports; verify every imported module, source file, and patch exists |
-
-Never report a network, permission, daemon, identity, or build blocker as a
-pass; disclose the exact failure.
-
-## Local Commits & Git Signing
-
-Keep commits narrow, stage only task-relevant changes, and do not push unless
-requested. Use **only** these two commit message formats:
+提交标题使用下列格式。软件没有语义版本时，使用锁文件或源码中可核实的短修订号。
 
 ```text
 app: add|del|upgrade|downgrade|modified [software] vX.Y.Z
 config: changed [description]
 ```
 
-If software has no semantic version, use the 7-character revision from
-`flake.lock` or its upstream `src` (extend only on collision); never invent
-versions.
-
-- **Signing key**: Default Git signing uses OpenPGP key
-  `6CA74D44095DEBB5DA35444508A5B955EF921DC3` (`08A5B955EF921DC3`).
-  The old signing subkey `2F31F8DA00E861F5C496FD993FEF51244D8595AF`
-  (`3FEF51244D8595AF`) is revoked and was removed from this host's public
-  keyring on 2026-11-02; do not restore it.
-- Before troubleshooting signing, inspect effective `user.signingkey`,
-  `gpg.format`, and `gpg.program`. `sec>` / `ssb>` indicate hardware-card keys.
-- When verifying signatures, check the signing fingerprint, key status,
-  `GOODSIG`, `VALIDSIG`, and exit status. Ignore an informational `KEYEXPIRED`
-  notice on an unrelated old subkey when `GOODSIG`/`VALIDSIG` succeed on the
-  active key; treat an applicable `REVKEYSIG` or `EXPKEYSIG` as a failure.
-- Always attempt normal GPG signing first. Only fall back to `--no-gpg-sign` if
-  the configured hardware/signing key is unavailable, and explicitly report the
-  signing failure to the user.
+签名提交用`git verify-commit --raw HEAD`核对退出码、`GOODSIG`、`VALIDSIG`和实际指纹。区分旧子密钥的提示和本次签名的吊销或过期状态。最后检查工作树，说明本次改动、通过的检查、实际生效范围、未验证项和保留的其他工作。

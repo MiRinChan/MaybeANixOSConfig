@@ -5,5 +5,6 @@
     ./git.nix
     ./gram.nix
     ./toolchains.nix
+    ./gce/gce-build.nix
   ];
 }

@@ -1,13 +1,9 @@
 {pkgs, ...}:
 # media - control and enjoy audio/video
 {
-  # imports = [
-  # ];
-
   home.packages = with pkgs; [
     # audio control
     pavucontrol
-    playerctl
     pulsemixer
     # images
     imv
@@ -36,7 +32,7 @@
   };
 
   services = {
-    playerctld.enable = true;
+    playerctld.enable = true; # Also installs playerctl.
     easyeffects.enable = true;
   };
 }

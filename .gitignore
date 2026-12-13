@@ -1,2 +1,5 @@
 # Ignore result
 result
+
+# Python bytecode
+__pycache__/

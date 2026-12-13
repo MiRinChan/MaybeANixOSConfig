@@ -8,6 +8,7 @@
     ./nix.nix
     ./desktop.nix
     ./services.nix
+    ./flatpak.nix
     ./secrets.nix
     ./accounts.nix
     ./authentication.nix

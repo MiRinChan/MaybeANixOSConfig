@@ -3,6 +3,7 @@ set -euo pipefail
 cd /home/builder
 # shellcheck source=env.sh
 source ~/scripts/env.sh
+forge_cef_profile "$2"
 mkdir -p work ccache
 cd work
 export PATH="$PWD/depot_tools:$PATH"
@@ -48,16 +49,19 @@ started=$SECONDS
 python3 ~/scripts/cef_profiles.py check "$2" "$machine" > ~/environment.json
 (
   cd src/chromium/src
-  autoninja "${jobs[@]}" -C out/Release_GN_x64 cef_resources
+  autoninja "${jobs[@]}" -C out/Release_GN_x64 cef_resources cef_make_headers
+  test -s out/Release_GN_x64/gen/cef/include/cef_api_versions.h
   test -s out/Release_GN_x64/gen/cef/grit/cef_resources.h
+  cp out/Release_GN_x64/siso_metrics.json "$HOME/headers.jsonl"
   autoninja "${jobs[@]}" -C out/Release_GN_x64 cefclient chrome_sandbox
-  python3 ~/scripts/timing.py out/Release_GN_x64/siso_metrics.json > ~/timing.json
+  python3 ~/scripts/timing.py "$HOME/headers.jsonl" out/Release_GN_x64/siso_metrics.json > ~/timing.json
 )
 timing=("$HOME/timing.json")
 mode=(--no-build --force-distrib)
 python3 automate.py "${args[@]}" --no-update "${mode[@]}" --minimal-distrib-only --no-distrib-archive
 ccache --print-stats | python3 ~/scripts/metrics.py "$((SECONDS-started))" "${timing[@]}" > ~/build.json
 find src/chromium/src/cef/binary_distrib -name libcef.so -size +1M -print -quit | grep .
-tar -cf - -C src/chromium/src/cef binary_distrib | zstd -1 -T4 > ~/libcef.tar.zst
+LC_ALL=C tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+  --mode='u+rwX,go+rX,go-w' -cf - -C src/chromium/src/cef binary_distrib | zstd -1 -T4 > ~/libcef.tar.zst
 zstd -t ~/libcef.tar.zst
 python3 ~/scripts/provenance.py > ~/release.json

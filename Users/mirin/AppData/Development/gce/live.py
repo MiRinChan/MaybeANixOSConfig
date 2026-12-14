@@ -76,8 +76,12 @@ def stage(root, dest, old, final):
     return changed
 
 
-def run(root=ROOT,state=STATE,artifact=None,stats=None):
+def run(root=ROOT,state=STATE,artifact=None,stats=None,*,base=BASE,release=None):
     final=artifact is not None
+    branch=base.split('/')[-2]
+    if base!=BASE:
+        check(state.resolve()!=STATE.resolve() and root.resolve()!=ROOT.resolve(),'Refuse shared 8078 state')
+        check(not final or (release and release.get('branch')==branch),'Missing matching release metadata')
     state.mkdir(parents=True,exist_ok=True)
     index=state/'live-index.json'
     pending=state/'batch.json'
@@ -103,7 +107,7 @@ def run(root=ROOT,state=STATE,artifact=None,stats=None):
             atomic(pending,batch)
         finishing=batch['final']
         check(not finishing or final,'Final publication pending')
-        drive=Drive(BASE) if finishing else Snapshots(BASE)
+        drive=Drive(base) if finishing else Snapshots(base)
         window=Window(8 if finishing else 3)
         objects=drive.index('objects')
         artifacts=drive.index('artifacts')
@@ -126,6 +130,8 @@ def run(root=ROOT,state=STATE,artifact=None,stats=None):
         fresh={s['sha'] for s in additions}
         meta['shards']=[s for s in old['shards'] if s['sha'] not in fresh]+additions
         meta['kind']='complete' if finishing else 'snapshot'
+        if finishing and release:
+            meta['release']=dict(release,build='local-'+meta['artifact'])
         version=commit(drive,state,meta,window)
         old['entries'].update(batch['entries'])
         old.update(at=time.time(),shards=meta['shards'],version=version)
@@ -137,14 +143,14 @@ def run(root=ROOT,state=STATE,artifact=None,stats=None):
         pending.unlink()
         shutil.rmtree(cache)
         if not finishing:
-            versions=sorted(k for k in drive.index('manifests') if VERSION.fullmatch(k))
+            versions=sorted(k for k in drive.index('manifests') if VERSION.fullmatch(k) and (state/k).is_file())
             if len(versions)>3:
                 from shards import load_manifest
                 current=drive.index('objects')
                 for k in versions[-3:]:
                     verify(load_manifest(drive,k),current,artifacts)
             for k in versions[:-3]:
-                command('rclone','deletefile',BASE+'/snapshots/'+k,'--drive-use-trash=true')
+                command('rclone','deletefile',base+'/snapshots/'+k,'--drive-use-trash=true')
         if finishing or not final:
             return
 

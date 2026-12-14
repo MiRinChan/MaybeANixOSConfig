@@ -50,11 +50,17 @@ def show(root):
     elapsed=max(0,end-c['started'])
     deadline=c['started']+60*c['minutes']
     print(f'已用 {elapsed/60:.1f} 分钟')
-    if c['profile']=='cef-e2':
-        print(f'估算费用 USD {elapsed/3600*.31:.3f}（未扣赠金，未含额外流量）')
+    import cold
+    if c['profile'] in cold.E2:
+        print(f'估算费用 USD {elapsed/3600*cold.HOURLY_USD:.3f}（未扣赠金，未含额外流量）')
     if done.exists():
         print('已停止，实例和启动盘已删除' if json.loads(done.read_text()).get('stopped') else '已校验上传，实例及启动盘已删除')
         return
+    latest=work/'snapshots/latest.json'
+    if latest.exists():
+        snap=json.loads(latest.read_text())
+        print('最近快照',dt.datetime.fromtimestamp(snap['created']/1e9).strftime('%F %T'),
+              snap['count'],'分片，',round(snap['size']/2**20,1),'MiB')
     print('预计自动删除时间',dt.datetime.fromtimestamp(deadline).strftime('%F %T'))
     try:
         data=remote(work,c)
@@ -76,4 +82,12 @@ def show(root):
             f.seek(max(0,log.stat().st_size-65536))
             steps=re.findall(rb'\[(\d+)/(\d+)\]',f.read())
         if steps:
-            print('最近记录',b'/'.join(steps[-1]).decode())
+            step,total=map(int,steps[-1])
+            follow=work/'follow.json'
+            if follow.exists(): step=max(step,json.loads(follow.read_text())['steps'])
+            offset=work/'prior-steps'
+            if offset.exists():
+                prior=int(offset.read_text())
+                step+=prior
+                total+=prior
+            print('最近记录',f'{step}/{total}')

@@ -18,6 +18,10 @@ def put(p,v):
 def validate(msg,latest,now):
     require(isinstance(msg,dict))
     fields={'action','job','created','id'}
+    if msg.get('action')=='prebuild':
+        require(isinstance(msg.get('rev'),str) and re.fullmatch('[a-f0-9]{40}',msg['rev']))
+        require(msg.get('profile')=='small')
+        fields.update(['rev','profile'])
     if msg.get('action')=='start':
         from cef_profiles import PROFILES
         import cold
@@ -25,7 +29,7 @@ def validate(msg,latest,now):
         require(msg.get('profile') in cold.E2 and msg['profile'] in PROFILES[msg['branch']]['machines'])
         fields.update(['branch','profile'])
     require(set(msg)==fields)
-    require(msg['action'] in ('start','stop') and re.fullmatch('[a-f0-9]{24}',msg['id']))
+    require(msg['action'] in ('start','stop','prebuild') and re.fullmatch('[a-f0-9]{24}',msg['id']))
     require(msg['job']==latest and re.fullmatch('build-[a-f0-9]{16}',latest))
     require(type(msg['created'])==int and -5<=now-msg['created']<=90)
 
@@ -80,7 +84,18 @@ def tick():
         config=read(ROOT/'project.json')
         flag=ROOT/('action-'+rid)
         with flag.open('x') as f: f.write(str(time.time()))
-        if msg['action']=='stop':
+        if msg['action']=='prebuild':
+            from prewarm import sync
+            from nix_prewarm import allowance as nix_allowance
+            nix_allowance(ROOT,config,time.time())
+            task=sync()
+            require(task.get('run_id') and task['rev']==msg['rev'])
+            require(msg.get('profile')=='small')
+            sp.run(['systemd-run','--user','--collect','--unit=forge-manual-rins',
+                    '--property=UMask=0077','--property=Nice=15','--property=IOSchedulingClass=idle',
+                    '--setenv=PATH='+os.environ['PATH'],str(Path.home()/'.forge/gce-build'),'prewarm','build',msg['rev']],check=True)
+            result='prebuilding'
+        elif msg['action']=='stop':
             stop(work,config)
             result='stopped'
         else:

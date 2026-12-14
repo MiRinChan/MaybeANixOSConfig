@@ -1,5 +1,7 @@
 # 临时GCE编译机
 
+[新机器获取固定SDK、恢复控制机及检查用户服务](recovery/README.md)
+
 分别激活rins的NixOS配置和mirin的独立Home Manager配置后，执行以下只读检查。首次使用需先执行`gcloud auth login`，选择项目所属账号。不要把凭据放进仓库。
 
 ```sh
@@ -10,7 +12,7 @@ gce-build check --profile small
 gce-build check --profile cef-e2
 ```
 
-本机状态目录为`~/.local/state/gce-build`，权限0700。已有project.json记录project和billing，后者仅填账单ID。cache.key是本机私钥，权限0600。迁移时安全备份，轮换后同步更新Windows/System32/nix.nix的公钥。rclone使用现有gdrive配置。服务仅监听127.0.0.1:17891。普通构建可加`--extra-substituters http://127.0.0.1:17891`。云构建已自动加此选项。未全局启用该地址，以免离线或用户退出时拖慢系统构建。
+本机状态目录为`~/.local/state/gce-build`，权限0700。已有project.json记录project和billing，后者仅填账单ID。cache.key是本机私钥，权限0600。迁移时安全备份，轮换后同步更新Windows/System32/nix.nix的公钥。rclone使用现有gdrive配置。服务仅监听127.0.0.1:17891。普通构建可加`--extra-substituters http://127.0.0.1:17891`。云构建已自动加此选项。当前主机已将该地址和Attic加入系统缓存源。
 
 ## 每次运行前
 
@@ -25,6 +27,35 @@ gce-build check --profile cef-e2
 ```
 
 核对后15分钟内有效。赠金需剩余超过7小时。运行10至360分钟，另计10分钟余量，估价不能超过cap，cap最多为余额一半。启动前消耗预算文件。此检查依赖人工输入，无法实时阻止出站超支或检测其他项目支出。Google预算告警无法硬性封顶。要求绝不扣款时保留免费试用，无法确认时不要启动。
+
+## 按需调度Nix构建
+
+先查看单个目标的计划。以下命令不会创建实例。第二条命令会实际获取或在本机构建输出。
+
+```sh
+~/.forge/gce-build auto ~/nixos-config#cef8078 --plan --gce
+~/.forge/gce-build auto ~/nixos-config#cef8078
+```
+
+`local`表示输出已在本机。`substitute-or-local`表示交给本机Nix尝试替代或构建，包括缓存查询异常的情况。`build`表示Nix明确列出了需要构建的目标派生。计划中的`request_gce`只说明调度意向，不代表预算或配额已通过。
+
+需要付费构建时，显式运行`~/.forge/gce-build auto .#myPackage --gce`。仅支持small机型和默认区域。此命令锁定派生及输出名，检查一次性预算、配额和已有实例，创建前再查一次缓存。缺少预算时停止。普通rebuild不会调用此调度器。
+
+IAP断线后最多重试两次，重连沿用已验证的主机密钥。任务记录位于`~/.local/state/gce-build/$(cat ~/.local/state/gce-build/latest-nix-job)`。取消和超时会核对实例与磁盘归属后清理。`finished.json`含有`stopped: true`时表示任务中止，不能当作成功。上传失败时保留硬性删除时限。
+
+## 发布和查询Nix输出
+
+远程Nix任务自动发布输出。要手动发布一个可信的本机输出，可使用以下命令。发布会签名并上传整个运行时依赖闭包，请先确认其中不含秘密或不应共享的文件。
+
+```sh
+out=$(nix build --no-link --print-out-paths .#myPackage)
+~/.forge/gce-build cache-publish "$out"
+~/.forge/gce-build cache-info "$out"
+```
+
+本机保留签名私钥。Attic使用forge公钥，Drive使用mirin-gce-1公钥。Drive路径为`gdrive:gce-build/nix`。先写入并回读校验nar目录，再写入并校验元数据。每个来源各用一个空白Store恢复，禁用构建和其他缓存，逐一比较输出的NAR SHA-256。暂存和恢复需要至少两倍的闭包大小，另留5GiB。
+
+`cache-info`读取本机最后一次验证成功的发布记录，不查询实时可用性。每次发布的记录保留在任务目录的`verified-cache.json`中。来源为发布时的本机Store或GCE任务，GCE任务也可能复用已有依赖。发布失败不会覆盖上次成功记录。远程任务另以`finished.json`记录清理结果，发布成功本身不能证明实例已删除。
 
 ## 启动与恢复
 
@@ -68,7 +99,11 @@ Nix使用IAP、固定SSH主机公钥和ssh-ng。ubuntu的builder加入nix-users�
 
 本地复用测试中，原目录的1300次调用全部直接命中。改成out/CacheTest后，命中率降至0.95%。恢复原目录后，阶段吞吐量从约8.5升至51.2步/秒。不能用阶段吞吐量推算链接和打包耗时。
 
-云端准备阶段固定CEF、depot_tools和自动化脚本版本。恢复前和编译前均执行profile8078.sh。脚本检查源码实际路径、Git提交、ccache配置以及ccache、Clang、LLD和out/Release_GN_x64/args.gn的SHA-256。不匹配时停止。先构建cef_resources并确认生成gen/cef/grit/cef_resources.h，再构建cefclient和chrome_sandbox。保留hash_dir=true。生产配置不添加路径映射。
+云端准备阶段固定CEF、depot_tools和自动化脚本版本。恢复前和编译前均执行profile8078.sh。脚本检查源码实际路径、Git提交、ccache配置以及ccache、Clang、LLD和out/Release_GN_x64/args.gn的SHA-256。不匹配时停止。先构建cef_resources并确认生成gen/cef/grit/cef_resources.h，再构建cefclient和chrome_sandbox。保留hash_dir=true。8078和8127保持原有缓存规则。
+
+新分支使用cwd-v1。Docker和GCE共用scripts目录中的env.sh与cef.sh。在GN生成前执行`forge_cef_profile "$branch"`。cef-ccache.sh将当前输出目录映射到/build，同时设置-ffile-prefix-map和-fdebug-prefix-map。保留CCACHE_BASEDIR、compiler_check=content和hash_dir=true。默认仍使用/home/builder/work/src/chromium/src和out/Release_GN_x64。清单记录包装脚本的SHA-256。仅在映射规则、源码版本、编译器和GN配置匹配时允许等价目录复用。旧分支不迁移。不同Chromium版本仍单独管理。
+
+隔离测试脚本为recovery/path-probe.py。把可信的Ninja编译命令列表挂载至/commands，把cef-ccache.sh挂载至/wrapper，只读挂载源码卷至/home/builder。脚本仅在临时目录创建缓存。8127的5条Release编译命令在改名和换工作目录后分别命中5次，未映射时各命中0次。目标文件和依赖文件与直接调用Clang的结果一致。样本不能代表完整构建的命中率。
 
 编译期间，快照定时器每10分钟检查一次。跳过最近120秒内变化的条目。稳定增量达到512MiB，或有变化且距上次提交已满30分钟时，以3路并发上传。snapshots保留最近3份完整清单。最终上传用8路并发，复用已有分片并写入manifests。恢复时按清单顺序叠加。默认读取最终清单。中断后可使用以下命令将最近的中途快照完整恢复到独立空目录。使用前检查可用空间。
 
@@ -86,7 +121,7 @@ python3 shards.py restore "$HOME/cef-recovery" --state "$HOME/.local/state/gce-b
 
 ## Attic
 
-本机Attic服务只监听127.0.0.1:17892。forge缓存允许回环读取，上传需要本机签发的30分钟令牌。构建机拿不到签名密钥。使用`gce-build cached .#package`在本机按需添加Attic和Drive及其公钥。临时Nix构建使用相同的读取配置。未全局替换原有缓存源。Attic服务配置、数据库、签名材料和分块数据保存在~/.local/state/gce-build/attic，权限0700。迁移时需要安全保留该目录，勿上传到公开仓库。
+本机Attic服务只监听127.0.0.1:17892。forge缓存允许回环读取，上传需要本机签发的30分钟令牌。构建机拿不到签名密钥。使用`gce-build cached .#package`在本机按需添加Attic和Drive及其公钥。临时Nix构建使用相同的读取配置。系统仍保留原有公共缓存源。Attic服务配置、数据库、签名材料和分块数据保存在~/.local/state/gce-build/attic，权限0700。迁移时需要安全保留该目录，勿上传到公开仓库。
 
 Nix输出先在本机推送至Attic并验签，Drive仍保留独立签名的标准二进制缓存。页面上的完整验证时间由nix_inventory.py生成。避免自动反复下载全部历史NAR。
 
@@ -192,3 +227,38 @@ bash test.sh
 ```
 
 测试需要本机的CMake、C++编译器、Make、Bubblewrap、Xvfb和FFmpeg。首次准备需要已导入的8078包或对应的Nix缓存。第二份输入来自CEF上游Linux64 Minimal二进制发行包，仅供隔离测试。下载与解包校验见build-env.sh。未向Forge发布此包。渲染在独立网络和PID命名空间内使用Xvfb，关闭GPU。测试比较CEF API哈希，检查独立渲染进程、中文语言包、页面脚本绘制的颜色标记及正常退出。输出在test156/frame.png和test158/frame.png。未测试硬件加速、外网访问或完整桌面集成。
+
+## 推送后登记，手动预构建rins
+
+将配置和flake.lock提交并推送到MiRinChan/MaybeANixOSConfig的master。GitHub Actions工作流forge-ready.yml仅记录完整提交号，无需检出、凭据或私网访问。控制机的forge-candidates.timer每5分钟查询一次成功记录。仅本地提交或推送到其他分支都不会触发。控制机离线时，恢复后会检查最新提交。
+
+在私有仪表盘选择“构建操作”，核对master提交号，再点击预构建。控制机只求值并核对rins的系统输出路径。GCE使用e2-standard-8编译该提交的nixosConfigurations.rins.config.system.build.toplevel。失败不会回退到本机编译。每月最多4次，每次预留750日元，最长3小时。失败也占一次。此预算独立于CEF，属于估算，不能限制Google最终账单。也可以在终端操作。
+
+```sh
+~/.forge/gce-build prewarm sync
+~/.forge/gce-build prewarm status
+# 将下方变量设为你刚才查看的完整40位提交号
+~/.forge/gce-build prewarm build "$rev"
+```
+
+启动时再次查询远端master。发现更新则拒绝旧请求。运行中锁定源码。GCE直接向gdrive:gce-build/nix/nar上传缺少的压缩包。控制机检查Drive的SHA-256和大小，确认实例清理后在本机签名，先发布依赖，再发布系统入口。此流程只发布到Drive。记录位于~/.local/state/gce-build/prewarm/runs。若仅签名或发布失败，重试可复用已清理任务的上传结果。
+
+显示就绪后，检查本地HEAD、flake.lock和工作树是否与该提交一致。照常执行nh os switch ~/nixos-config --ask。Nix通过http://127.0.0.1:17891按需查询签名元数据并下载缺少的路径。若刚查询过缺失的路径，Nix可能暂时保留未命中记录。预构建不会切换系统。
+
+## CEF自动预热
+
+forge-cef-watch.timer每天检查Linux64稳定版，只选择最新主版本。已覆盖的主版本、旧分支补丁、测试版和单独的Chromium推送不会触发。按上海自然月最多两次，每次预留750日元，合计1500日元。即使失败也保留名额，同一主版本不会自动重复。此上限用于调度估算，不能代替云账单限制。
+
+控制机只在prewarm/cef.json为waiting-budget时等待赠金核验。由本机定期核验任务在免费试用有效期内，核实Google Cloud控制台显示的实际项目、账单账户、剩余试用赠金、期限、现有实例、配额和当期费用。使用前重新核对发行版本、候选清单和prewarm/receipts。无法确认或有自付风险时停止。绝不把旧余额的核验时间更新为当前时间。仅在有新鲜证据时创建~/.local/state/gce-build/prewarm/budget.json。用0600权限原子创建，不覆盖现有文件，不使用普通构建的budget.json。
+
+字段project和billing来自核验过的project.json，prewarm为candidate.json的完整version，branch为Chromium版本第三段字符串。checked为实际核验时间，expires为真实赠金到期时间的保守下界，均为Unix秒。credit只能填确认可用且扣除其他预留的整数日元，至少1500。trial_confirmed须为true。固定profile为cef-e2-cold，zone为us-central1-a，currency为JPY，minutes为360，hourly为80，transfer为250，cap为750。若这些预留不足，停止。不要填web、authorized_pool或resume_snapshot。15分钟内运行下列命令，过期则停止。
+
+```sh
+systemctl --user start --no-block forge-cef-watch.service
+~/.forge/gce-build prewarm status
+~/.forge/gce-build status
+```
+
+此服务只向实例传递固定的版本信息、临时读取授权及单文件上传会话。成功后使用recovery/accept-cef.py和实例、磁盘列表核验。时限到达可能只保留中间快照。没有完整SDK时不能标记发布成功。
+
+手动选择版本时，先运行`~/.forge/gce-build cef-version 158.0.7`。命令核对公开稳定版索引及上游源码，不创建实例。相同短版本号存在多个提交时，改用带Git和Chromium信息的完整版本。已有SDK优先按完整构建编号获取。显式构建需要对应的普通一次性预算，额外包含version完整版本及branch。使用--profile cef-e2或--profile cef-e2-cold并加--create。热构建要求匹配的缓存，版本可解析不保证任意旧版均适配当前工具链。

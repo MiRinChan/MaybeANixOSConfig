@@ -1,0 +1,141 @@
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import prewarm as n
+import cef_watch as c
+
+class Prewarm(unittest.TestCase):
+    def setUp(self):
+        td=tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root=Path(td.name)
+        self.rev='a'*40
+        p=patch.object(n,'STATE',self.root)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_signal_alone_never_builds(self):
+        with patch.object(n,'head',return_value=self.rev),patch.object(n,'check_signal',return_value=123),patch('prewarm.sp.check_output') as call:
+            self.assertEqual(n.sync()['run_id'],123)
+            call.assert_not_called()
+            self.assertFalse((self.root/'roots').exists())
+
+    def test_stale_or_missing_signal(self):
+        with patch.object(n,'head',return_value=self.rev),patch.object(n,'check_signal',return_value=None),patch('prewarm.sp.check_output') as call:
+            for rev in [self.rev,'b'*40,'../../fake']:
+                with self.assertRaises(SystemExit): n.run(rev)
+            call.assert_not_called()
+        with patch.object(n,'head',side_effect=[self.rev,'b'*40]),patch.object(n,'check_signal',return_value=123),patch('prewarm.sp.check_output') as call:
+            with self.assertRaises(SystemExit): n.run(self.rev)
+            call.assert_not_called()
+
+    def test_explicit_build_is_pinned_and_never_switches(self):
+        import nix_prewarm as gce
+        with patch.object(n,'head',return_value=self.rev),patch.object(n,'check_signal',return_value=123), \
+                patch.object(gce,'allowance'),patch('prewarm.sp.check_output',side_effect=RuntimeError('simulated')) as call, \
+                patch('prewarm.shutil.disk_usage') as usage:
+            usage.return_value.free=100*2**30
+            with self.assertRaisesRegex(RuntimeError,'simulated'): n.run(self.rev)
+            cmd=call.call_args.args[0]
+            self.assertEqual(cmd[:2],['nix','eval'])
+            self.assertIn('--no-update-lock-file',cmd)
+            self.assertEqual(cmd[cmd.index('--max-jobs')+1],'0')
+            self.assertIn('rev='+self.rev+'#'+n.TARGET,cmd[-1])
+            self.assertEqual(n.read(self.root/'runs'/(self.rev+'.json'))['status'],'failed')
+
+    def test_nix_monthly_pool(self):
+        import nix_prewarm as g
+        cfg=dict(project='p',billing='b')
+        now=1797248000
+        pool=self.root/'prewarm/nix-gce'
+        n.save(pool/'policy.json',dict(cfg,credit=15000,verified=now-60,expires=now+90*86400,
+                                       trial_confirmed=True,limit=3000,currency='JPY'))
+        n.save(pool.parent/'pending.json',dict(rev=self.rev,run_id=123))
+        with patch.object(g,'head',return_value='b'*40),self.assertRaises(ValueError):
+            g.reserve(self.root,cfg,self.rev,'stale',now)
+        with patch.object(g,'head',return_value=self.rev):
+            for i in range(4):
+                b=g.reserve(self.root,cfg,self.rev,str(i),now)
+                self.assertEqual((b['remaining'],b['cap'],b['minutes']),(4-i,750,180))
+            with self.assertRaises(ValueError):g.reserve(self.root,cfg,self.rev,'five',now)
+            self.assertEqual(g.allowance(self.root,cfg,now+31*86400)['remaining'],4)
+            for changed,when in [(dict(cfg,billing='other'),now+31*86400),(cfg,now+91*86400)]:
+                with self.assertRaises(ValueError):g.allowance(self.root,changed,when)
+
+    def test_cloud_command_is_not_local(self):
+        import nix_prewarm as g
+        import subprocess
+        path='/nix/store/'+'a'*32+'-nixos-system-rins-test'
+        with patch.object(g.sp,'run') as call,patch.object(g.sp,'check_output',
+                 side_effect=[b'archive','0',path,'{}']),patch.object(g.nar_drive,'prepare',return_value={'new':1}):
+            self.assertEqual(g.build(['ssh','guest'],'builder@127.0.0.1:1234','key','pin',self.rev,
+                         path,self.root,None,g.time.monotonic()+60),[path])
+            cmds=[item.args[0] for item in call.call_args_list]
+            self.assertTrue(all(cmd[0]=='ssh' or cmd[:2]==['nix','copy'] for cmd in cmds))
+            self.assertIn('rev='+self.rev,cmds[-1][-1])
+            self.assertIn(' build ',cmds[-1][-1])
+            subprocess.run(['bash','-n','-c',cmds[-1][-1]],check=True)
+
+    def test_stable_selection_and_duplicate(self):
+        def row(version,channel='stable'):
+            return dict(cef_version=version,chromium_version=version.split('chromium-')[1],
+                        channel=channel,files=[dict(type='minimal')])
+        v='158.0.7+g8900448+chromium-158.0.8127.108'
+        versions=c.candidates(dict(linux64=dict(versions=[
+            row('159.0.1+g1111111+chromium-159.0.8150.2','beta'),row(v),
+            row('156.0.35+gee5e2fa+chromium-156.0.8078.149')])))
+        self.assertEqual(versions[max(versions)],v)
+        with patch.object(c,'STATE',self.root),patch.object(c,'versions',return_value=versions),patch.object(c.releases,'read',return_value=[dict(chromium='158.0.8127.100')]),patch.object(c,'resolve') as resolver:
+            c.scan(True)
+            resolver.assert_not_called()
+
+    def test_budget_and_month(self):
+        now=1797248000
+        c.reserve(self.root,159,now,'one')
+        self.assertFalse(c.allowed(self.root,159,now))
+        c.reserve(self.root,160,now,'two')
+        self.assertFalse(c.allowed(self.root,161,now))
+        self.assertTrue(c.allowed(self.root,161,now+31*86400))
+        self.assertFalse(c.allowed(self.root,159,now+31*86400))
+        pin=dict(chromium='158.0.8127.108',version='example')
+        b=dict(branch='8127',prewarm='example',profile='cef-e2-cold',zone='us-central1-a',
+               currency='JPY',cap=750,hourly=80,transfer=250,minutes=360)
+        c.check_budget(b,pin)
+        for change in [dict(web=True),dict(cap=751),dict(branch='8078'),dict(prewarm='other'),dict(profile='c4')]:
+            with self.assertRaises(ValueError):c.check_budget(dict(b,**change),pin)
+
+class NarIntegrity(unittest.TestCase):
+    def test_metadata_rejects_substitution(self):
+        from nar_drive import validate
+        name='a'*32
+        path='/nix/store/'+name+'-probe'
+        h='0'*52
+        meta=f'StorePath: {path}\nURL: nar/{h}.nar.zst\nCompression: zstd\nFileHash: sha256:{h}\nFileSize: 1\nNarHash: sha256:{h}\nNarSize: 3\nReferences: \n'
+        item=dict(narHash='sha256-'+'A'*43+'=',narSize=3,references=[])
+        def check(text,closure):
+            return validate({name+'.narinfo':text},closure,path)
+        self.assertIn(path,check(meta,{path:item})[0])
+        for bad in [meta.replace('nar/','../'),meta.replace('NarSize: 3','NarSize: 4'),
+                    meta.replace('References: ','References: unrelated'),
+                    meta.replace('NarHash: sha256:0','NarHash: sha256:1')]:
+            with self.assertRaises(RuntimeError): check(bad,{path:item})
+        with self.assertRaises(RuntimeError): check(meta,{path:item,path+'-extra':item})
+
+    def test_repeat_publication_without_instance(self):
+        import builder,nix_prewarm,nar_drive
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            state=root/'prewarm'
+            rev='a'*40
+            work=root/('build-'+'1'*16)
+            output='/nix/store/'+'a'*32+'-nixos-system-rins-test'
+            n.save(work/'spent.json',dict(revision=rev))
+            n.save(work/'cleaned.json',dict(instance_id='1'))
+            n.save(work/'nar-plan.json',dict(output=output))
+            record=state/'runs'/(rev+'.json')
+            n.save(record,dict(status='failed',cloud_job=work.name))
+            with patch.object(n,'STATE',state),patch.object(n,'head',return_value=rev),patch.object(n,'check_signal',return_value=1),patch.object(nix_prewarm,'expected_path',return_value=output),patch.object(builder,'provision') as create,patch.object(nar_drive,'publish',return_value=dict(outputs={output:1},caches=[dict(mode='metadata')])):
+                n.run(rev)
+                create.assert_not_called()
+                self.assertEqual(n.read(record)['status'],'ready')

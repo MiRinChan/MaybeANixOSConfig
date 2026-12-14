@@ -14,6 +14,13 @@ def publish_delta(root, state, job, upload, window, artifact):
     parent=job.get('meta') or {}
     chosen=set(job['chosen'])
     previous={}
+    if (not parent or parent.get('kind')=='snapshot') and (state/'checkpoint.json').exists():
+        import checkpoint
+        saved=checkpoint.previous(state)
+        previous={key:entry[4] for key,entry in saved['entries'].items()}
+        parent=dict(shards=saved['shards'])
+        chosen.clear()
+        job['stats']['checkpoint_shards']=len(parent['shards'])
     for item in parent.get('shards',[]):
         if item['sha'] in chosen:
             previous.update(json.loads((state/(item['sha']+'.installed')).read_text()))
@@ -35,9 +42,12 @@ def publish_delta(root, state, job, upload, window, artifact):
             return publish_data(delta,state,job['objects'],job['artifacts'],upload,
                                 window,artifact=artifact,parent=parent,restored=set(),stats=stats)
         check(parent.get('shards'),'No cache entries to publish')
+        started=time.monotonic()
         sha=digest(artifact)
         if sha not in job['artifacts']:
             upload(artifact,sha,'artifacts',sha)
+        stats.update(upload_seconds=round(time.monotonic()-started,3),new=0,
+                     reused=len(parent['shards']),retries=window.retries,transfers=window.limit)
         return dict(format=FORMAT,created=time.time_ns(),shards=parent['shards'],
                     artifact=sha,stats=stats)
 
@@ -49,7 +59,7 @@ def main():
     state.mkdir(exist_ok=True)
     job = json.loads(input())
     lock = threading.RLock()
-    window = Window()
+    window = Window(3 if job.get("snapshot") else 8)
     auth = {}
 
     def ask(**kw):
@@ -69,9 +79,24 @@ def main():
     def upload(*args):
         send(*args, session, state, window)
 
-    if job['mode'] == 'restore':
+    import fcntl
+    guard=(state/'publication.lock').open('a')
+    fcntl.flock(guard,fcntl.LOCK_EX)
+    if job.get('snapshot'):
+        from checkpoint import snapshot
+        result=snapshot(root,state,job,upload,window)
+    elif job['mode'] == 'restore':
         chosen, metrics = restore(job['meta'], job['objects'], root, state,
-                                  token, window, job['cap']*GIB)
+                                  token, window, job['cap']*GIB, measured=job.get('measured'))
+        if job['meta'].get('kind')=='snapshot':
+            from live import stamp, atomic
+            items=job['meta']['shards']
+            check(len(chosen)==len(items),'Partial checkpoint restore')
+            hashes={}
+            for item in items:
+                hashes.update(json.loads((state/(item['sha']+'.installed')).read_text()))
+            entries={k:stamp((root/k).stat())+[sha] for k,sha in hashes.items()}
+            atomic(state/'checkpoint.json',dict(shards=items,entries=entries,at=time.time()))
         result = dict(chosen=list(chosen), stats=metrics)
     else:
         artifact = Path.home()/'libcef.tar.zst'

@@ -66,12 +66,17 @@ def verify_tree(branch):
     for item in ['out/Release_GN_x64/args.gn','third_party/llvm-build/Release+Asserts/bin/clang',
                  'third_party/llvm-build/Release+Asserts/bin/ld.lld']:
         if not (src/item).is_file(): raise SystemExit('Missing '+item)
-    if branch=='8078':
+    if branch=='8078' and p['cef']=='69a489b1dd77e5af1f2523665120b4f882cd39d6':
         subprocess.run(['bash',Path(__file__).with_name('profile8078.sh')],check=True,stdout=subprocess.DEVNULL)
 
 if __name__=='__main__':
     import sys
     action,branch,machine=sys.argv[1:]
+    selected=Path(__file__).with_name('release-pin.json')
+    if selected.exists():
+        pin=json.loads(selected.read_text())
+        if pin['chromium'].split('.')[2]!=branch: raise SystemExit('Wrong branch')
+        PROFILES[branch]=pin
     p=profile(branch,machine)
     if action=='pins':
         print(p['cef'],p['depot'],p['automate'])

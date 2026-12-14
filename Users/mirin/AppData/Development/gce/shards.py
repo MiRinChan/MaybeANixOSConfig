@@ -183,7 +183,22 @@ def commit(drive, state, meta, window):
     return name
 
 
-def recommendation(meta, cap):
+def measurement_path(state,meta):
+    return state/'restore-measurements'/(hashlib.sha256(encode(meta)).hexdigest()+'.json')
+
+
+def record_measurement(state,meta,metrics):
+    # A skipped layer or a resumed download cannot measure a clean restore.
+    if (not meta.get('artifact') or metrics['selected']!=len(meta['shards'])
+            or metrics['restore_bytes']!=sum(s['size'] for s in meta['shards'])):
+        return
+    from live import atomic
+    path=measurement_path(state,meta)
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    atomic(path,dict(manifest=path.stem,time=time.time(),**metrics))
+
+
+def recommendation(meta, cap, measured=None):
     stats = meta.get('stats', {})
     seconds = stats.get('build_seconds', 0)
     restored = stats.get('restore_bytes', 0)
@@ -193,13 +208,23 @@ def recommendation(meta, cap):
     if ratio < .1 or stats['restore_seconds'] > seconds * ratio:
         return min(cap, restored // 2)
     if ratio > .5 and stats['restore_seconds'] < .1 * seconds:
+        # Use an exact, recent measurement only for a proven high-hit cache.
+        # The configured byte ceiling and the 10% time limit still apply.
+        if measured:
+            total=sum(s['size'] for s in meta['shards'])
+            if (measured.get('manifest')==hashlib.sha256(encode(meta)).hexdigest()
+                    and 0<=time.time()-measured['time']<86400
+                    and measured['selected']==len(meta['shards'])
+                    and measured['restore_bytes']==total
+                    and 0<measured['restore_seconds']<seconds*.1):
+                return min(cap,total)
         return min(cap, restored * 2)
     return min(cap, restored)
 
 
-def restore(meta, objects, root, state, token, window, cap, full=False):
+def restore(meta, objects, root, state, token, window, cap, full=False, measured=None):
     start = time.monotonic()
-    budget = sum(s["size"] for s in meta["shards"]) if full else recommendation(meta, cap)
+    budget = sum(s["size"] for s in meta["shards"]) if full else recommendation(meta, cap, measured)
     chosen = set()
     for item in sorted(meta['shards'], key=lambda s: -s['hot']):
         if item['size'] <= budget:
@@ -290,7 +315,10 @@ def main():
     prev, objects, artifacts = latest(drive)
     if args.job == 'restore':
         check(prev, 'Empty cache')
-        return restore(prev, objects, args.root, state, drive.access, window, args.max_gib*GIB, args.full)
+        clean=not any(state.iterdir()) and (not args.root.exists() or not any(args.root.iterdir()))
+        result=restore(prev, objects, args.root, state, drive.access, window, args.max_gib*GIB, args.full)
+        if clean: record_measurement(shared,prev,result[1])
+        return result
     check(json.loads(command("rclone","about","gdrive:","--json"))["free"] > 150*GIB,
           "Low Drive space")
     def upload(*a):

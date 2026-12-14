@@ -41,10 +41,10 @@ def validate(args,b):
             b.get('currency')!='JPY' or b.get('hourly',0)<70 or b.get('transfer',0)<60):
         raise SystemExit('Cold E2 requires a separate branch-specific 360-minute JPY budget and zero restore')
 
-def warm_cache(meta,branch,cap):
+def warm_cache(meta,branch,cap,measured=None):
     if not meta or not meta.get('shards') or cap<=0: return False
     from shards import recommendation
-    if sum(item['size'] for item in meta['shards'])>recommendation(meta,cap*2**30): return False
+    if sum(item['size'] for item in meta['shards'])>recommendation(meta,cap*2**30,measured): return False
     release=meta.get('release')
     if not release: return branch=='8078'
     from cef_profiles import profile

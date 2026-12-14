@@ -44,6 +44,24 @@ class Shards(unittest.TestCase):
         stats.update(restore_seconds=2, hit_rate=.8)
         self.assertEqual(recommendation(dict(stats=stats), 12*GIB),12*GIB)
 
+    def test_measured_full_restore(self):
+        import time,json
+        from shards import measurement_path,record_measurement
+        meta=dict(artifact='a'*64,stats=dict(build_seconds=1000,restore_seconds=30,
+                  hit_rate=.6,restore_bytes=2*GIB),shards=[dict(size=5*GIB)])
+        path=measurement_path(self.root,meta)
+        record_measurement(self.root,meta,dict(restore_bytes=0,selected=0,restore_seconds=1))
+        self.assertFalse(path.exists())
+        record_measurement(self.root,meta,dict(restore_bytes=5*GIB,selected=1,restore_seconds=65))
+        trial=json.loads(path.read_text())
+        self.assertEqual(recommendation(meta,8*GIB,trial),5*GIB)
+        self.assertEqual(recommendation(meta,3*GIB,trial),3*GIB)
+        for change in [dict(time=time.time()-86401),dict(time=time.time()+3600),
+                       dict(selected=0),dict(restore_bytes=4*GIB),dict(restore_seconds=100),
+                       dict(manifest='f'*64)]:
+            self.assertEqual(recommendation(meta,8*GIB,dict(trial,**change)),4*GIB)
+        self.assertEqual(recommendation(dict(meta,artifact='b'*64),8*GIB,trial),4*GIB)
+
     def test_refuse_incomplete(self):
         key='a'*64
         with self.assertRaises(RuntimeError):

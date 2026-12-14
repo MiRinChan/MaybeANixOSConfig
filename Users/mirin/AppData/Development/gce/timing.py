@@ -49,5 +49,13 @@ def summarize(path):
                 main_links=mains)
 
 
+def sequential(paths):
+    # The header prerequisite and the main build run in separate Siso processes.
+    parts=[summarize(path) for path in paths]
+    result={k:sum(part[k] for part in parts) for k in parts[0] if k!='main_links'}
+    result['main_links']={k:v for part in parts for k,v in part['main_links'].items()}
+    return result
+
+
 if __name__=='__main__':
-    print(json.dumps(summarize(sys.argv[1])))
+    print(json.dumps(sequential(sys.argv[1:])))

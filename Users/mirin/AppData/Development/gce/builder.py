@@ -7,7 +7,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
-from attic_cache import options, push
+from attic_cache import options
+import nix_publish
 import cold
 import re
 import secrets
@@ -59,13 +60,14 @@ def budget(b, args, now):
     return b["minutes"]
 
 
-def publish(src, dst, *filters):
-    run("rclone", "copy", src, dst, "--checksum", "--immutable", *filters)
-    run("rclone", "check", src, dst, "--one-way", "--download", *filters)
-
-
-def main(integration=None):
+def main(integration=None,scheduled=None):
     os.umask(0o077)
+    if sys.argv[1:2]==['cef-version']:
+        from cef_watch import requested
+        return requested(sys.argv[2:])
+    if sys.argv[1:2]==['prewarm']:
+        import prewarm
+        return prewarm.main(sys.argv[2:])
     if sys.argv[1:2]==['plan']:
         return cold.plan(sys.argv[2:])
     if sys.argv[1:2]==['profiles']:
@@ -82,23 +84,59 @@ def main(integration=None):
         return run('nix','build',*options(),*sys.argv[2:])
     here = Path(__file__).parent
     p = argparse.ArgumentParser(prog="gce-build",epilog="Local Nix build with Attic: gce-build cached .#package")
-    p.add_argument("job", choices=["check", "cef", "nix", "status"])
+    p.add_argument("job", choices=["check", "cef", "nix", "auto", "status", "cache-publish", "cache-info"])
     p.add_argument("target", nargs="?")
-    p.add_argument("--profile", choices=PROFILES, default="c4")
+    p.add_argument("--profile", choices=PROFILES)
     p.add_argument("--zone", default="us-central1-a")
     p.add_argument("--create", action="store_true")
     p.add_argument("--restore-gib", type=int)
     p.add_argument('--web-id',help=argparse.SUPPRESS)
     p.add_argument('--budget-digest',help=argparse.SUPPRESS)
+    p.add_argument('--gce',action='store_true',help='auto: permit a budgeted small E2 builder on cache miss')
+    p.add_argument('--plan',action='store_true',help='auto: show the route without starting a build')
     args = p.parse_args()
+    if args.job in ('cache-publish','cache-info'):
+        require(args.target and nix_publish.STORE.fullmatch(args.target), 'Specify one absolute store output')
+        require(not (args.gce or args.plan or args.create or args.profile or args.web_id or args.budget_digest
+                     or args.restore_gib is not None), 'Only a store output is accepted')
+        if args.job=='cache-info':
+            entry=ROOT/'nix-outputs'/(Path(args.target).name+'.json')
+            require(entry.is_file(),'No verified publication for this path')
+            print(entry.read_text(),end='')
+            return
+    if args.job=='auto':
+        require(args.profile in (None, "small"), "auto supports only the small profile")
+        import nix_schedule
+        require(not (args.create or args.web_id or args.budget_digest or args.restore_gib is not None)
+                and args.zone==cold.ZONE, 'auto accepts only a target, --plan and --gce')
+        if not nix_schedule.dispatch(args): return
+        require((ROOT/'budget.json').is_file(),'Cache miss. No budget.json available. No VM created.')
+    elif args.gce or args.plan:
+        p.error('--gce and --plan require auto')
+    args.profile = args.profile or "c4"
     if args.job == 'status':
         from status import show
         return show(ROOT)
     if args.restore_gib is None:
         args.restore_gib = 0 if args.profile == cold.COLD else 8 if args.profile == cold.WARM else 32
     ROOT.mkdir(parents=True, exist_ok=True)
-    lock = (ROOT / "lock").open("a")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (ROOT / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another Forge job holds the build lock")
+        if args.job=='cache-publish':
+            work=ROOT/('publish-'+secrets.token_hex(8))
+            work.mkdir()
+            record=nix_publish.publish(ROOT,work,[args.target],DRIVE,dict(kind='local-store'))
+            print(json.dumps(record,indent=2))
+            return
+        args.scheduled=scheduled
+        return provision(args,here,integration)
+
+
+def provision(args,here,integration):
+    import nix_schedule
     config = json.loads((ROOT / "project.json").read_text())
     args.project, args.billing = config["project"], config["billing"]
     machine, cores, disk, size = PROFILES[args.profile]
@@ -144,9 +182,18 @@ def main(integration=None):
     else:
         require(args.profile not in cold.E2, "Use small for E2 Nix jobs")
         require((ROOT / "cache.key").is_file(), "Missing local signing key")
-        run("nix", "derivation", "show", args.target, stdout=sp.DEVNULL)
-    token = ROOT / "budget.json"
-    if args.web_id:
+        if not getattr(args,'rins_revision',None):
+            run("nix", "derivation", "show", args.target, stdout=sp.DEVNULL)
+    revision=getattr(args,"rins_revision",None)
+    scheduled=getattr(args,"scheduled",None)
+    token = (ROOT/"prewarm" if scheduled else ROOT) / "budget.json"
+    if revision:
+        import nix_prewarm
+        require(args.job=='nix' and args.profile=='small' and args.zone==cold.ZONE and not args.web_id
+                and args.target==nix_prewarm.target(revision), 'Invalid rins request')
+        require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
+        b=nix_prewarm.allowance(ROOT,config,time.time())
+    elif args.web_id:
         from control import allowance
         require(args.job=='cef' and args.target=='8078' and args.profile=='cef-e2'
                 and re.fullmatch('[a-f0-9]{24}',args.web_id),'Invalid web job')
@@ -163,8 +210,18 @@ def main(integration=None):
             require(hashlib.sha256(raw).hexdigest()==args.budget_digest and b.get('web') is True
                     and args.job=='cef' and args.profile in cold.E2 and args.target==b.get('branch')
                     and args.zone==cold.ZONE, 'Web budget changed')
+    if scheduled:
+        import cef_watch
+        cef_watch.check_budget(b,scheduled)
+        require(args.job=='cef' and args.target==b['branch'] and args.profile==cold.COLD
+                and profile(args.target)==scheduled, 'Mismatched scheduled build')
+    elif 'prewarm' in b:
+        raise SystemExit('Scheduled budget reserved for the release watcher')
+    elif args.job=='cef' and profile(args.target).get('version'):
+        require(b.get('version')==profile(args.target)['version'] and b.get('branch')==args.target,
+                'A version-specific budget is required')
     cold.validate(args,b)
-    minutes = budget(b, args, time.time())
+    minutes = b["minutes"] if revision else budget(b, args, time.time())
     if cores == 48:
         require(type(b.get("c4_free")) is int and b["c4_free"] >= cores,
                 "Confirm current free C4 quota in the selected region")
@@ -173,23 +230,52 @@ def main(integration=None):
         require(0 <= args.restore_gib <= 100, "Invalid restore cap")
         require(json.loads(read("rclone", "about", "gdrive:", "--json"))["free"] >= 150 * 2**30,
                 "Require 150 GiB of Drive headroom")
-        if args.profile==cold.COLD:
+        snapshot=b.get('resume_snapshot')
+        if 'resume_snapshot' in b:
+            from shards import VERSION
+            require(args.profile==cold.WARM and not args.web_id and not args.budget_digest
+                    and args.zone==cold.ZONE and b.get('branch')==args.target and not b.get('web')
+                    and isinstance(snapshot,str) and VERSION.fullmatch(snapshot)
+                    and b.get('currency')=='JPY' and b['hourly']>=70 and b['transfer']>=60,
+                    'Resume requires a pinned, branch-specific E2 budget')
+        if args.profile==cold.COLD or snapshot:
             require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
-        prepared = prepare(args.target, args.project, cold_start=args.profile==cold.COLD)
+        prepared = prepare(args.target, args.project, cold_start=args.profile==cold.COLD,snapshot=snapshot)
+        if args.profile==cold.COLD:
+            from viewer import grant
+            grant(prepared[0],args.project)
         if args.profile == "cef-e2":
-            require(minutes <= 180 and args.restore_gib <= 8 and cold.warm_cache(prepared[1]["meta"],args.target,args.restore_gib),
+            from shards import measurement_path
+            job=prepared[1]
+            path=measurement_path(ROOT,job["meta"])
+            if path.is_file():
+                job["measured"]=json.loads(path.read_text())
+            require(minutes <= 180 and args.restore_gib <= 8 and cold.warm_cache(job["meta"],args.target,args.restore_gib,job.get("measured")),
                     "E2 requires an existing cache, at most 8 GiB restore and 180 min")
         budget(b, args, time.time())
+    if args.gce and not nix_schedule.confirm(args,info,c): return
     name = "build-" + secrets.token_hex(8)
+    if scheduled:
+        cef_watch.reserve(ROOT/'prewarm/receipts',int(scheduled['chromium'].split('.')[0]),time.time(),name)
     work = ROOT / name
     work.mkdir()
+    if args.job=='cef':
+        (work/'pins.json').write_text(json.dumps(profile(args.target)))
     if args.job == 'cef':
         (work/'branch').write_text(args.target)
     key = work / "id"
     run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key)
     meta = work / "ssh"
     meta.write_text("builder:" + key.with_suffix(".pub").read_text())
-    if args.web_id:
+    if revision:
+        try:
+            b=nix_prewarm.reserve(ROOT,config,revision,name,time.time())
+        except BaseException:
+            key.unlink(missing_ok=True)
+            raise
+        (work/'spent.json').write_text(json.dumps(b))
+        args.work=work
+    elif args.web_id:
         with (ROOT/('web-'+args.web_id+'.reserved')).open('x') as receipt:
             receipt.write(name)
         (work/'spent.json').write_text(json.dumps(b))
@@ -209,97 +295,123 @@ def main(integration=None):
         "--no-restart-on-failure")
     desc = info(*vm, "describe", name, zone)
     (work/'instance-id').write_text(str(desc['id']))
-    if args.profile in cold.E2:
+    import nix_remote
+    import signal
+    def cancel(signum,frame):
+        raise KeyboardInterrupt
+    previous=signal.getsignal(signal.SIGTERM)
+    if args.job=='nix':
+        signal.signal(signal.SIGTERM,cancel)
+    try:
+        if args.profile in cold.E2:
+            import datetime as dt
+            from status import register
+            register(work,'',0,dt.datetime.fromisoformat(desc['creationTimestamp']).timestamp(),args.profile,minutes)
+        ip = desc["networkInterfaces"][0]["accessConfigs"][0]["natIP"]
+        known = work / "known"
+        for _ in range(36):
+            time.sleep(5)
+            try:
+                keys = info(*vm, "get-guest-attributes", name, zone, "--query-path=hostkeys/")
+                rows = keys if isinstance(keys, list) else keys["queryValue"]["items"]
+                pub = next(x.get("value", x.get("VALUE")) for x in rows
+                           if x.get("key", x.get("KEY")) == "ssh-ed25519")
+                break
+            except (sp.CalledProcessError, StopIteration):
+                continue
+        else:
+            raise SystemExit("Guest key unavailable, waiting for automatic expiry")
+        line = "ssh-ed25519 " + pub.removeprefix("ssh-ed25519 ").split()[0]
+        known.write_text(ip + " " + line + "\n")
+        # IAP carries SSH over HTTPS when the local egress blocks port 22.
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        tunnel_cmd=[*c, "start-iap-tunnel", name, "22", zone,
+                           f"--local-host-port=127.0.0.1:{port}",
+                           "--iap-tunnel-disable-connection-check"]
+        tunnel=sp.Popen(tunnel_cmd)
+
+        def close_tunnel():
+            if tunnel.poll() is None:
+                tunnel.terminate()
+                try:
+                    tunnel.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    tunnel.kill()
+                    tunnel.wait()
+
+        atexit.register(close_tunnel)
+        host = f"builder@127.0.0.1:{port}"
+        ssh = ["ssh", "-i", key, "-oIdentitiesOnly=yes", "-oBatchMode=yes",
+               "-oConnectTimeout=20", "-oHostKeyAlias=" + ip, "-p", str(port),
+               "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + str(known),
+               "builder@127.0.0.1"]
+        def connect(restart=False):
+            nonlocal tunnel
+            for attempt in range(12):
+                if restart or tunnel.poll() is not None:
+                    close_tunnel()
+                    tunnel=sp.Popen(tunnel_cmd)
+                    restart=False
+                time.sleep(3)
+                if nix_remote.connected(ssh): return
+                restart=attempt in (3,7)
+            raise SystemExit("SSH not ready before timeout")
+        connect()
         import datetime as dt
         from status import register
-        register(work,'',0,dt.datetime.fromisoformat(desc['creationTimestamp']).timestamp(),args.profile,minutes)
-    ip = desc["networkInterfaces"][0]["accessConfigs"][0]["natIP"]
-    known = work / "known"
-    for _ in range(36):
-        time.sleep(5)
-        try:
-            keys = info(*vm, "get-guest-attributes", name, zone, "--query-path=hostkeys/")
-            rows = keys if isinstance(keys, list) else keys["queryValue"]["items"]
-            pub = next(x.get("value", x.get("VALUE")) for x in rows
-                       if x.get("key", x.get("KEY")) == "ssh-ed25519")
-            break
-        except (sp.CalledProcessError, StopIteration):
-            continue
-    else:
-        raise SystemExit("Guest key unavailable, waiting for automatic expiry")
-    line = "ssh-ed25519 " + pub.removeprefix("ssh-ed25519 ").split()[0]
-    known.write_text(ip + " " + line + "\n")
-    # IAP carries SSH over HTTPS when the local egress blocks port 22.
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    tunnel = sp.Popen([*c, "start-iap-tunnel", name, "22", zone,
-                       f"--local-host-port=127.0.0.1:{port}",
-                       "--iap-tunnel-disable-connection-check"])
-
-    def close_tunnel():
-        if tunnel.poll() is None:
-            tunnel.terminate()
-            try:
-                tunnel.wait(timeout=5)
-            except sp.TimeoutExpired:
-                tunnel.kill()
-                tunnel.wait()
-
-    atexit.register(close_tunnel)
-    host = f"builder@127.0.0.1:{port}"
-    ssh = ["ssh", "-i", key, "-oIdentitiesOnly=yes", "-oBatchMode=yes",
-           "-oConnectTimeout=20", "-oHostKeyAlias=" + ip, "-p", str(port),
-           "-oStrictHostKeyChecking=yes", "-oUserKnownHostsFile=" + str(known),
-           "builder@127.0.0.1"]
-    for _ in range(12):
-        require(tunnel.poll() is None, "IAP tunnel exited")
-        time.sleep(3)
-        if sp.run([*ssh, "true"]).returncode == 0:
-            break
-    else:
-        raise SystemExit("SSH not ready before timeout")
-    import datetime as dt
-    from status import register
-    register(work,ip,port,dt.datetime.fromisoformat(desc["creationTimestamp"]).timestamp(),args.profile,minutes)
-    if args.job == "cef":
-        cef_job(ssh, here, args.project, args.target, work, prepared, args.restore_gib, args.profile)
-    else:
-        run(*ssh, "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nix-bin && sudo usermod -aG nix-users builder && "
-            "echo 'trusted-users = root builder' | sudo tee -a /etc/nix/nix.conf && "
-            "sudo systemctl restart nix-daemon")
-        pin = base64.b64encode(line.encode()).decode()
-        builder = f"ssh-ng://{host} x86_64-linux {key} 1 1 big-parallel - {pin}"
-        outputs = read("nix", "build", "--no-substitute" if integration else "--fallback", "--no-link", "--print-out-paths", "--max-jobs", "0",
-                       "--builders", builder, "--builders-use-substitutes",
-                       *options(), args.target).splitlines()
-        require(outputs, "No outputs")
-        cache = work / "cache"
-        run("nix", "copy", "--to", cache.as_uri() + "?secret-key=" + str(ROOT / "cache.key"), *outputs)
-        require(any(cache.glob("*.narinfo")) and all("Sig: mirin-gce-1:" in x.read_text()
-                for x in cache.glob("*.narinfo")), "Missing signature")
-        push(outputs)
-        publish(cache / "nar", DRIVE + "/nix/nar")
-        publish(cache, DRIVE + "/nix", "--exclude", "/nar/**")
-    if integration:
-        integration(ssh, here, args.project, work)
-    close_tunnel()
-    current = info(*vm, "describe", name, zone)
-    require(current["id"] == desc["id"] and current["labels"]["temporary-builder"] == name
-            and len(current["disks"]) == 1 and current["disks"][0]["autoDelete"], "VM changed")
-    run(*vm, "delete", name, zone, "--delete-disks=boot")
-    disk = current["disks"][0]["source"].split("/")[-1]
-    require(not info(*c, "disks", "list", "--filter=name=" + disk + " AND zone:(" + args.zone + ")"),
-            "Boot disk still present")
+        if args.job=='cef':
+            register(work,ip,port,dt.datetime.fromisoformat(desc["creationTimestamp"]).timestamp(),args.profile,minutes)
+        else:
+            (work/'nix-target.json').write_text(json.dumps(dict(target=args.target,profile=args.profile)))
+            (ROOT/'latest-nix-job').write_text(name)
+        if args.job == "cef":
+            cef_job(ssh, here, args.project, args.target, work, prepared, args.restore_gib, args.profile, reconnect=lambda:connect(True))
+        else:
+            pin = base64.b64encode(line.encode()).decode()
+            builder = f"ssh-ng://{host} x86_64-linux {key} 1 1 big-parallel - {pin}"
+            build = ["nix", "build", "--no-substitute" if integration else "--fallback", "--no-link", "--print-out-paths", "--max-jobs", "0",
+                           "--builders", builder, "--builders-use-substitutes",
+                           *options(), args.target]
+            start=dt.datetime.fromisoformat(desc['creationTimestamp']).timestamp()
+            deadline=time.monotonic()+start+60*minutes-time.time()-90
+            if revision:
+                outputs=nix_prewarm.build(ssh,host,key,pin,revision,args.output,work,lambda:connect(True),deadline)
+            else:
+                outputs=nix_remote.execute(ssh,build,lambda:connect(True),deadline)
+            require(outputs, "No outputs")
+            (work/'outputs.json').write_text(json.dumps(outputs))
+            if not revision: nix_publish.publish(ROOT,work,outputs,DRIVE,
+                dict(kind='gce-job',target=args.target,profile=args.profile,instance_id=str(desc['id'])))
+        if integration:
+            integration(ssh, here, args.project, work)
+        close_tunnel()
+    except BaseException as exc:
+        if args.job=='nix':
+            signal.signal(signal.SIGTERM,previous)
+            nix_remote.delete_owned(info,run,c,name,zone,desc['id'])
+            key.unlink(missing_ok=True)
+            reason='cancelled' if isinstance(exc,KeyboardInterrupt) else 'timeout' if isinstance(exc,(sp.TimeoutExpired,TimeoutError)) else 'failed'
+            (work/'finished.json').write_text(json.dumps(dict(end=time.time(),stopped=True,reason=reason)))
+        raise
+    finally:
+        if args.job=='nix': signal.signal(signal.SIGTERM,previous)
+    nix_remote.delete_owned(info,run,c,name,zone,desc['id'])
     end=time.time()
     result=dict(end=end)
     if args.profile in cold.E2:
         start=dt.datetime.fromisoformat(desc['creationTimestamp']).timestamp()
         result.update(instance_seconds=round(end-start,2),
                       estimated_usd=round((end-start)*cold.HOURLY_USD/3600,4))
-    (work/'finished.json').write_text(json.dumps(result))
     key.unlink()
+    if revision:
+        args.instance_id=str(desc['id'])
+        (work/'cleaned.json').write_text(json.dumps(dict(end=end,instance_id=args.instance_id)))
+        return
+    (work/'finished.json').write_text(json.dumps(result))
     print("Verified upload and deleted", name)
+    if args.job=="nix": print(*outputs,sep="\n")
 
 
 if __name__ == "__main__":

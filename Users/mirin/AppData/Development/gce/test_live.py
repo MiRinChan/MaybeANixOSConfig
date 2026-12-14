@@ -23,3 +23,13 @@ class Live(unittest.TestCase):
                 p.write_bytes(b'two')
                 self.assertEqual(set(stage(root,dest,old,False)),{key})
             self.assertEqual(set(stage(root,dest,old,True)),{key})
+
+    def test_branch_isolation(self):
+        from live import run
+        other='gdrive:gce-build/cef/8127/v2'
+        with self.assertRaisesRegex(RuntimeError,'shared'):
+            run(base=other)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError,'metadata'):
+                run(Path(tmp)/'root',Path(tmp)/'state',Path(tmp)/'artifact',base=other,
+                    release=dict(branch='8078'))

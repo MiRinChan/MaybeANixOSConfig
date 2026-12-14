@@ -53,8 +53,10 @@ if log.exists():
             f.seek(max(0,(work/'prior.log').stat().st_size-65536))
             old=re.findall(rb'\[(\d+)/\d+\]',f.read())
             if old:
-                st['step']+=int(old[-1])
-                st['total']+=int(old[-1])
+                prior=work/'prior-steps'
+                offset=int(prior.read_text()) if prior.exists() else int(old[-1])
+                st['step']+=offset
+                st['total']+=offset
                 st['resumed']=True
     # Siso elapsed time is relative to each invocation.
     series={}
@@ -66,6 +68,14 @@ if log.exists():
     if series:
         last=max(series)
         st['series']=[round(max(0,series.get(i,0)-series.get(i-1,0))/30,1) if i in series and i-1 in series else 0 for i in range(max(1,last-39),last)]
+follow=work/'follow.json'
+if follow.exists() and not st.get('end'):
+    point=json.loads(follow.read_text())
+    if point['steps']>st.get('step',0) and st.get('total'):
+        st['step']=point['steps']
+        st['log'].append([str(int(point['time']-c['started']))+'s','F','SISO',point['target'][:165]])
+        # The pre-disconnect activity graph no longer describes live throughput.
+        st.pop('series',None)
 runs=[]
 def manifest_info(info):
     return [len(info['shards']),sum(x['size'] for x in info['shards']),info['artifact']]
@@ -75,7 +85,7 @@ def secs(v): return f'{v:,.1f} 秒'
 catalog={row['build']:row for row in releases.read()}
 def artifact_rows(cache,branch,release=None):
     rows=[['缓存分片',f'{cache[0]} 个，{cache[1]/2**30:.2f} GiB'],['LibCEF SHA-256',cache[2]]]
-    if branch: rows.append(['Google Drive',f'gdrive:gce-build/cef/{branch}/v2'])
+    if branch: rows.append(['产物存储',f'Google Drive / CEF {branch}'])
     if release and release['sha256']==cache[2]:
         rows.extend([[label,release[k]] for k,label in [('cef','CEF 版本'),('chromium','Chromium 版本'),('revision','CEF 提交'),('build','完整构建编号')] if release.get(k)])
     return rows
@@ -108,16 +118,68 @@ def cloud(folder):
             if 'hits' in item: rows.append(['缓存命中',f"{item['hits']:,} / {item['hits']+item['misses']:,}"])
             rows.extend(artifact_rows(cache,branch,release))
             break
+    snapshot=folder/'snapshots/latest.json'
+    if (not end or result.get('stopped')) and snapshot.exists():
+        snap=json.loads(snapshot.read_text())
+        if current: st['cache']=[snap['count'],snap['size'],None]
+        rows.append(['最近快照',time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(snap['created']/1e9))])
+        rows.append(['已验证快照',f"{snap['count']} 个分片，{snap['size']/2**20:.1f} MiB"])
+    if result.get('reason')=='timeout':
+        rows.append(['停止原因','已达到实例运行时限，实例与启动盘已清理'])
     if 'estimated_usd' in result: rows.append(['估算费用',f"${result['estimated_usd']:.3f}"])
     rows.insert(0,['启动时间',time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(info['started']))+' UTC+8'] if time.timezone==-28800 else ['启动时间',time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(info['started']))])
-    record(folder.name[-8:],'CEF '+branch if branch else '远程构建','GCE / e2-standard-8' if info['profile'] in cold.E2 else info['profile'],end or info['started'],end-info['started'] if end else None,rows,'已停止' if result.get('stopped') else '已完成' if end else '状态未知')
+    record(folder.name[-8:],'CEF '+branch if branch else '临时构建','临时构建机' if info['profile'] in cold.E2 else info['profile'],end or info['started'],end-info['started'] if end else None,rows,'已停止' if result.get('stopped') else '已完成' if end else '状态未知')
 for p in root.glob('build-*/connection.json'):
     cloud(p.parent)
 for p in root.glob('build-*/cache/*.narinfo'):
     fields=dict(line.split(': ',1) for line in p.read_text().splitlines() if ': ' in line)
     if not fields.get('StorePath','').startswith('/nix/store/') or not fields.get('Sig'): continue
     store=Path(fields['StorePath']).name
-    record(p.parents[1].name[-8:],store.split('-',1)[-1],'Nix Remote Builder',p.stat().st_mtime,None,[['Store 路径','/nix/store/'+store],['NAR 大小',fields['NarSize']+' B'],['签名密钥',fields['Sig'].split(':')[0]]],'已签名')
+    title=store.split('-',1)[-1]
+    if title.startswith('gce-proof-'):
+        title='构建机验证 '+title[10:].replace('-locale',' 语言环境')
+        identity=['Store 哈希',store[:32]]
+    else:
+        identity=['Store 路径','/nix/store/'+store]
+    record(p.parents[1].name[-8:],title,'Nix 构建机',p.stat().st_mtime,None,
+           [identity,['NAR 大小',fields['NarSize']+' B'],['签名','缓存签名器']],'已签名')
+for path in root.glob('cef-*-v2/local-run.json'):
+    branch=path.parent.name[4:-3]
+    if not releases.BRANCH.fullmatch(branch) or (path.parent/'complete.json').exists(): continue
+    local=json.loads(path.read_text())
+    if not re.fullmatch('build-[0-9a-f]{16}',local.get('parent','')): continue
+    rows=[['来源构建','#'+local['parent'][-8:]],['恢复分片',str(local['shards'])],
+          ['已恢复缓存',f"{local['bytes']/2**30:.2f} GiB"]]
+    progress=base/'recovery'/branch/'local-build.log'
+    if progress.is_file():
+        with progress.open('rb') as stream:
+            stream.seek(max(0,progress.stat().st_size-65536))
+            steps=re.findall(rb'\[(\d+)/(\d+)\]',stream.read())
+        if steps: rows.append(['容器进度',b' / '.join(steps[-1]).decode()])
+    active=subprocess.run(['systemctl','--user','is-active','--quiet','forge-'+branch+'-local.service']).returncode==0
+    if active:
+        try:
+            counters=subprocess.check_output(['docker','exec','-u','builder','cef-'+branch+'-local',
+                'env','CCACHE_DIR=/home/builder/ccache','ccache','--print-stats'],
+                text=True,timeout=4,stderr=subprocess.DEVNULL)
+            numbers=dict(re.findall(r'^(\w+)\s+(\d+)$',counters,re.M))
+            hits=sum(int(numbers.get(key,0)) for key in ('direct_cache_hit','preprocessed_cache_hit'))
+            total=hits+int(numbers['cache_miss'])
+            if total: rows.append(['缓存命中',f'{hits:,} / {total:,} ({hits/total:.2%})'])
+        except (OSError,subprocess.SubprocessError,KeyError):
+            pass
+    localMetrics=path.parent/'metrics.jsonl'
+    if localMetrics.exists():
+        recent=localMetrics.read_text().splitlines()
+        if recent:
+            try:
+                last=json.loads(recent[-1])
+                if last.get('event')=='commit':
+                    rows.append(['最近备份',time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(last['time']))])
+            except ValueError:
+                pass
+    record('local-'+local['parent'][-8:],f'CEF {branch} 快照续编','容器构建机',local['start'],
+           now-local['start'] if active else None,rows,'构建中' if active else '待确认')
 for complete in root.glob('cef-*-v2/complete.json'):
     branch=complete.parent.name[4:-3]
     if not releases.BRANCH.fullmatch(branch): continue
@@ -127,7 +189,22 @@ for complete in root.glob('cef-*-v2/complete.json'):
     cache=manifest_info(info)
     release=catalog.get('local-'+cache[2])
     stats=info['stats']
-    record(cache[2][:8],f'CEF {branch} 源码编译','本地 Docker',info['created']/1e9,stats.get('build_seconds'),[['缓存命中',f"{stats['hits']:,} / {stats['hits']+stats['misses']:,}"]]+artifact_rows(cache,branch,release))
+    key=cache[2][:8]
+    rows=[]
+    parent=stats.get('resume_parent','')
+    if re.fullmatch('build-[0-9a-f]{16}',parent):
+        key='local-'+parent[-8:]
+        rows.append(['来源构建','#'+parent[-8:]])
+    total=stats['hits']+stats['misses']
+    rows.append(['缓存命中',f"{stats['hits']:,} / {total:,} ({stats['hits']/max(total,1):.2%})"])
+    if 'restore_seconds' in stats: rows.append(['恢复缓存',secs(stats['restore_seconds'])])
+    timing=stats.get('timing',{})
+    for field,label in [('compile_wall','编译'),('link_wall','链接'),('overlap','编译与链接重叠')]:
+        if field in timing: rows.append([label,secs(timing[field])])
+    if 'libcef.so' in timing.get('main_links',{}):
+        rows.append(['libcef.so 链接',secs(timing['main_links']['libcef.so'])])
+    record(key,f'CEF {branch} 源码编译','容器构建机',info['created']/1e9,stats.get('build_seconds'),
+           rows+artifact_rows(cache,branch,release))
 for release in catalog.values():
     if any(['完整构建编号',release['build']] in run['details'] for run in runs): continue
     record(release['id'],'CEF '+release['branch'],'Google Drive',release['created']/1e9,None,
@@ -141,7 +218,88 @@ timing=base/'timing/result.json'
 meta=base/'timing/resumed/siso_metadata.json'
 if timing.exists() and meta.exists():
     t=json.loads(timing.read_text())['total']
-    record(json.loads(meta.read_text())['build_id'][:8],'CEF 8078 缓存复用测试','本地 Docker',timing.stat().st_mtime,t['siso_seconds'],[['编译',secs(t['compile_wall'])],['链接',secs(t['link_wall'])],['编译与链接重叠',secs(t['overlap'])],['其他步骤',secs(t['other_wall'])]])
+    record(json.loads(meta.read_text())['build_id'][:8],'CEF 8078 缓存复用测试','容器构建机',timing.stat().st_mtime,t['siso_seconds'],[['编译',secs(t['compile_wall'])],['链接',secs(t['link_wall'])],['编译与链接重叠',secs(t['overlap'])],['其他步骤',secs(t['other_wall'])]])
+# Send only public output metadata, never command lines, credentials or budget files.
+artifacts=[]
+seen=set()
+for entry in sorted((root/'nix-outputs').glob('*.json')):
+    data=json.loads(entry.read_text())
+    store='/nix/store/'+entry.stem
+    digest=data['outputs'].get(store)
+    if not digest or not re.fullmatch(r'sha256-[A-Za-z0-9+/]{43}=',digest): continue
+    if not re.fullmatch(r'[a-z0-9]{32}-[a-zA-Z0-9+._?=-]+',entry.stem): continue
+    seen.add(store)
+    remote_job=data['source']['kind']=='gce-job'
+    details=[['Store 路径',store],['NAR SHA-256',digest],['发布任务',data['job']],
+             ['缓存存储','Google Drive']]
+    for cache in data['caches']:
+        label={'forge':'Attic','mirin-gce-1':'Drive'}.get(cache['key'])
+        if cache.get('mode')=='metadata': details.append(['Drive 按需下载','分片摘要及签名已确认'])
+        elif label: details.append([label+' 恢复',f"{cache['seconds']:.3f} 秒，已验签"])
+    artifacts.append(dict(id='nix-'+entry.stem[:32],title=entry.stem[33:],platform='临时构建机' if remote_job else '缓存发布器',
+                          ts=data['verified'],details=details,status='已验证',kind='Nix',digest=digest))
+for r in runs:
+    fields=dict(r['details'])
+    store=fields.get('Store 路径')
+    sha=fields.get('LibCEF SHA-256')
+    if fields.get('Store 哈希'):
+        artifacts.append(dict(r,kind='Nix',digest=fields['Store 哈希'],buildRef=r['id']))
+    elif store and store not in seen:
+        artifacts.append(dict(r,kind='Nix',digest=Path(store).name[:32],buildRef=r['id']))
+    elif sha and fields.get('完整构建编号'):
+        artifacts.append(dict(r,kind='CEF',digest=sha,buildRef=r['id'],status='已发布',
+                              title=fields.get('CEF 版本',r['title'])))
+for target in root.glob('build-*/nix-target.json'):
+    folder=target.parent
+    if not re.fullmatch(r'build-[0-9a-f]{16}',folder.name): continue
+    receipt=folder/'spent.json'
+    revision=json.loads(receipt.read_text()).get('revision') if receipt.exists() else None
+    pending=root/'prewarm/pending.json'
+    if revision and pending.exists() and revision==json.loads(pending.read_text()).get('rev'):
+        for item in artifacts:
+            if dict(item['details']).get('发布任务')==folder.name:
+                item['buildRef']='rins-'+revision[:12]
+        continue
+    finish=folder/'finished.json'
+    summary=json.loads(finish.read_text()) if finish.exists() else {}
+    published=folder/'verified-cache.json'
+    labels=[['任务编号',folder.name]]
+    if published.exists():
+        for path in json.loads(published.read_text())['outputs']:
+            labels.append(['Store 路径',path])
+        for item in artifacts:
+            if dict(item['details']).get('发布任务')==folder.name:
+                item['buildRef']=folder.name
+    stopped=summary.get('stopped')
+    status='已停止' if stopped else '已完成' if published.exists() and summary.get('end') else '待确认'
+    record(folder.name,'Nix 包构建','Nix 构建机',summary.get('end',target.stat().st_mtime),
+           None,labels,status)
+queue=root/'prewarm'
+pending=queue/'pending.json'
+if pending.exists():
+    task=json.loads(pending.read_text())
+    rev=task.get('rev','')
+    if re.fullmatch('[a-f0-9]{40}',rev):
+        report=queue/'runs'/(rev+'.json')
+        job=json.loads(report.read_text()) if report.exists() else {}
+        state=job.get('status','candidate' if task.get('run_id') else 'waiting')
+        if state=='ready' and not job.get('cloud_job'): state='candidate'
+        from nix_prewarm import allowance as nix_allowance
+        try: left=nix_allowance(root,json.loads((root/'project.json').read_text()),now)['remaining']
+        except (KeyError,ValueError,OSError): left=0
+        st['candidate']=dict(rev=rev,run=task.get('run_id'),state=state,remaining=left,profile='small')
+        status={'candidate':'待手动构建','waiting':'等待 GitHub Actions','building':'预构建中',
+                'publishing':'正在验证缓存','failed':'预构建失败','ready':'缓存已验证'}[state]
+        details=[['配置提交',rev],['目标主机','rins'],['构建机','e2-standard-8'],['调度器','Forge'],['缓存发布器','rins'],['系统切换','手动执行 rebuild']]
+        if task.get('run_id'): details.append(['GitHub Actions',str(task['run_id'])])
+        details.append(['本月剩余额度',f'{left} 次，每次预留 750 日元'])
+        if job.get('cloud_job'): details.append(['构建任务',job['cloud_job']])
+        if state=='ready':
+            details.extend([['系统输出',job['output']],['签名缓存','Google Drive，按需下载']])
+        if state=='failed': details.append(['日志','journalctl --user -u forge-manual-rins.service'])
+        record('rins-'+rev[:12],'NixOS rins 预构建','临时构建机',task['queued'],
+               job.get('end',now)-job['start'] if 'start' in job else None,details,status)
+st['artifacts']=sorted(artifacts,key=lambda row:row['ts'],reverse=True)
 st['runs']=sorted(runs,key=lambda run:run['ts'],reverse=True)
 inventory=root/'nix-inventory.json'
 if inventory.exists():

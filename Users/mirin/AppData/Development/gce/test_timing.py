@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from drive import Window, digest
-from timing import summarize
+from timing import summarize, sequential
 from worker import publish_delta
 
 class Timing(unittest.TestCase):
@@ -17,6 +17,10 @@ class Timing(unittest.TestCase):
                                           spans=[span],duration_nanos=99*10**9)),file=f)
             m=summarize(p)
             self.assertEqual((m['compile_wall'],m['link_wall'],m['overlap']),(3,2,1))
+
+            combined=sequential([p,p])
+            self.assertEqual((combined['compile_wall'],combined['link_wall'],combined['overlap']),(6,4,2))
+            self.assertEqual(combined['main_links'],{'cefclient':2})
 
     def test_remote_delta(self):
         with tempfile.TemporaryDirectory() as tmp:

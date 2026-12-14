@@ -43,9 +43,13 @@ def choices(root,config,now,remaining):
                 except (OSError,KeyError,TypeError,ValueError,SystemExit):
                     reason='没有适用于此分支和模式的有效网页预算。'
             hours=3 if warm else 6
+            jpy_rate=155
+            est_jpy=[dict(e,jpy=round(e['usd']*jpy_rate)) for e in ([] if warm else estimates)]
             rows.append(dict(branch=branch,profile=profile,chromium=p['chromium'],
                              revision=p['cef'][:8],hours=hours,until=until,
                              limit=round(cold.HOURLY_USD*hours,2),
-                             estimates=[] if warm else estimates,
+                             limit_jpy=round(cold.HOURLY_USD*hours*jpy_rate),
+                             lock_jpy=300 if pool else None,
+                             estimates=est_jpy,
                              remaining=remaining if pool else None,reason=reason))
     return rows

@@ -14,12 +14,19 @@ now=int(time.time())
 done=work/'finished.json'
 st=dict(job=name,updated=now,started=c['started'],deadline=c['started']+60*c['minutes'],profile=c['profile'],phase='offline',log=[])
 if c['profile'] in cold.E2:
-    st.update(machine='e2-standard-8',hourly=cold.HOURLY_USD)
+    st.update(machine='e2-standard-8',hourly=cold.HOURLY_USD,hourly_jpy=round(cold.HOURLY_USD*155))
+st['usd_jpy']=155
 st['remaining']=0
+cef_total_jpy=900
+cef_used_count=len(list(root.glob('web-*.reserved')))
+cef_limit_count=3
 try:
     from control import allowance
+    policy_cef=json.loads((root/'board-policy.json').read_text())
+    cef_total_jpy=policy_cef.get('limit',900)
+    cef_limit_count=max(1,cef_total_jpy//300)
     allowance(json.loads((root/'project.json').read_text()),now)
-    st['remaining']=(json.loads((root/'board-policy.json').read_text())['limit']//300)-len(list(root.glob('web-*.reserved')))
+    st['remaining']=max(0,cef_limit_count-cef_used_count)
 except (OSError,ValueError): pass
 from web_plans import choices
 st['plans']=choices(root,json.loads((root/'project.json').read_text()),now,st['remaining'])
@@ -126,7 +133,7 @@ def cloud(folder):
         rows.append(['已验证快照',f"{snap['count']} 个分片，{snap['size']/2**20:.1f} MiB"])
     if result.get('reason')=='timeout':
         rows.append(['停止原因','已达到实例运行时限，实例与启动盘已清理'])
-    if 'estimated_usd' in result: rows.append(['估算费用',f"${result['estimated_usd']:.3f}"])
+    if 'estimated_usd' in result: rows.append(['估算费用',f"{round(result['estimated_usd']*155):,} 日元"])
     rows.insert(0,['启动时间',time.strftime('%Y-%m-%d %H:%M:%S',time.localtime(info['started']))+' UTC+8'] if time.timezone==-28800 else ['启动时间',time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(info['started']))])
     record(folder.name[-8:],'CEF '+branch if branch else '临时构建','临时构建机' if info['profile'] in cold.E2 else info['profile'],end or info['started'],end-info['started'] if end else None,rows,'已停止' if result.get('stopped') else '已完成' if end else '状态未知')
 for p in root.glob('build-*/connection.json'):
@@ -235,7 +242,7 @@ for entry in sorted((root/'nix-outputs').glob('*.json')):
     for cache in data['caches']:
         label={'forge':'Attic','mirin-gce-1':'Drive'}.get(cache['key'])
         if cache.get('mode')=='metadata': details.append(['Drive 按需下载','分片摘要及签名已确认'])
-        elif label: details.append([label+' 恢复',f"{cache['seconds']:.3f} 秒，已验签"])
+        elif label: details.append([label+' 恢复',f"{cache['seconds']:.3f} 秒，已验证签名"])
     artifacts.append(dict(id='nix-'+entry.stem[:32],title=entry.stem[33:],platform='临时构建机' if remote_job else '缓存发布器',
                           ts=data['verified'],details=details,status='已验证',kind='Nix',digest=digest))
 for r in runs:
@@ -276,6 +283,14 @@ for target in root.glob('build-*/nix-target.json'):
            None,labels,status)
 queue=root/'prewarm'
 pending=queue/'pending.json'
+from nix_prewarm import allowance as nix_allowance, quota_summary as nix_quota_summary, parse_nix_log, next_reset_date
+try:
+    proj_cfg=json.loads((root/'project.json').read_text())
+except (OSError,ValueError):
+    proj_cfg={}
+nix_q=nix_quota_summary(root,proj_cfg,now)
+nix_locked_jpy=0
+cef_locked_jpy=300 if (not done.exists() and (root/'web-active').exists()) else 0
 if pending.exists():
     task=json.loads(pending.read_text())
     rev=task.get('rev','')
@@ -284,21 +299,108 @@ if pending.exists():
         job=json.loads(report.read_text()) if report.exists() else {}
         state=job.get('status','candidate' if task.get('run_id') else 'waiting')
         if state=='ready' and not job.get('cloud_job'): state='candidate'
-        from nix_prewarm import allowance as nix_allowance
-        try: left=nix_allowance(root,json.loads((root/'project.json').read_text()),now)['remaining']
+        try: left=nix_allowance(root,proj_cfg,now)['remaining']
         except (KeyError,ValueError,OSError): left=0
-        st['candidate']=dict(rev=rev,run=task.get('run_id'),state=state,remaining=left,profile='small')
+        if state in ('building','publishing'):
+            nix_locked_jpy=nix_q['unit_jpy']
+        st['candidate']=dict(rev=rev,run=task.get('run_id'),state=state,remaining=left,profile='small',
+                             used_count=nix_q['used_count'],limit_count=nix_q['limit_count'],
+                             used_jpy=nix_q['used_jpy'],total_jpy=nix_q['total_jpy'],
+                             lock_jpy=nix_q['unit_jpy'],locked_jpy=nix_locked_jpy,
+                             reset_date=nix_q['reset_date'])
         status={'candidate':'待手动构建','waiting':'等待 GitHub Actions','building':'预构建中',
                 'publishing':'正在验证缓存','failed':'预构建失败','ready':'缓存已验证'}[state]
         details=[['配置提交',rev],['目标主机','rins'],['构建机','e2-standard-8'],['调度器','Forge'],['缓存发布器','rins'],['系统切换','手动执行 rebuild']]
         if task.get('run_id'): details.append(['GitHub Actions',str(task['run_id'])])
-        details.append(['本月剩余额度',f'{left} 次，每次预留 750 日元'])
+        details.extend([
+            ['使用额度',f"{nix_q['used_jpy']:,} / {nix_q['total_jpy']:,} 日元（{nix_q['used_count']} / {nix_q['limit_count']} 次）"],
+            ['锁定额度',f"{nix_q['unit_jpy']:,} 日元"],
+            ['已锁定额度',f"{nix_locked_jpy:,} 日元"],
+            ['额度重置日期',nix_q['reset_date']],
+        ])
         if job.get('cloud_job'): details.append(['构建任务',job['cloud_job']])
         if state=='ready':
             details.extend([['系统输出',job['output']],['签名缓存','Google Drive，按需下载']])
         if state=='failed': details.append(['日志','journalctl --user -u forge-manual-rins.service'])
         record('rins-'+rev[:12],'NixOS rins 预构建','临时构建机',task['queued'],
                job.get('end',now)-job['start'] if 'start' in job else None,details,status)
+        # Live Nix progress & log stream (from nix-progress.json or active IAP tunnel fallback)
+        nix_job_name=job.get('cloud_job')
+        if not nix_job_name and (root/'latest-nix-job').exists():
+            cand_job=(root/'latest-nix-job').read_text().strip()
+            if re.fullmatch(r'build-[0-9a-f]{16}',cand_job):
+                nt=root/cand_job/'nix-target.json'
+                if nt.exists() and rev in nt.read_text():
+                    nix_job_name=cand_job
+        if nix_job_name and re.fullmatch(r'build-[0-9a-f]{16}',nix_job_name):
+            nwork=root/nix_job_name
+            prog_file=nwork/'nix-progress.json'
+            nprog=json.loads(prog_file.read_text()) if prog_file.exists() else None
+            if (not nprog or (state=='building' and now-nprog.get('updated',0)>25)) and state=='building':
+                try:
+                    ps_out=subprocess.check_output(['pgrep','-af',f'start-iap-tunnel {nix_job_name}'],text=True,timeout=3)
+                    pm=re.search(r'--local-host-port=127\.0\.0\.1:(\d+)',ps_out)
+                    if pm and (nwork/'id').exists() and (nwork/'known').exists():
+                        alias=(nwork/'known').read_text().split()[0]
+                        raw_probe=subprocess.check_output(
+                            ['ssh','-oBatchMode=yes','-oConnectTimeout=5','-oStrictHostKeyChecking=yes',
+                             '-oHostKeyAlias='+alias,'-oUserKnownHostsFile='+str(nwork/'known'),
+                             '-i',str(nwork/'id'),'-p',pm[1],'builder@127.0.0.1',
+                             'echo "EXIT=$(cat ~/rins/exit 2>/dev/null || echo running)"; '
+                             'echo "NARS=$(ls ~/forge-nar/cache/nar 2>/dev/null | wc -l)"; '
+                             'echo "UPLOAD=$(pgrep -fc nar_guest.py 2>/dev/null || echo 0)"; '
+                             'echo "---LOG---"; tail -c 131072 ~/rins/log 2>/dev/null || true'],
+                            text=True,errors='replace',timeout=10)
+                        meta_part,_,raw_log=raw_probe.partition('---LOG---\n')
+                        meta_kv=dict(line.split('=',1) for line in meta_part.splitlines() if '=' in line)
+                        nars=int(meta_kv.get('NARS','0') or 0)
+                        nprog=parse_nix_log(raw_log,started=job.get('start',task['queued']),now=now,total_closure=nars)
+                        if meta_kv.get('EXIT')=='0' or int(meta_kv.get('UPLOAD','0') or 0)>0:
+                            nprog['phase']='publishing'
+                            nprog['exported']=max(nprog.get('exported',0),nars)
+                            nprog['step']=nars
+                            nprog['total']=nars
+                            nprog['percent']=96.0
+                            nprog['eta_seconds']=None
+                            nprog['log']=(nprog.get('log',[])+[['','S','UPLOAD',f'正在上传并验证签名 {nars:,} 个 NAR 到 Google Drive']])[-80:]
+                        nprog['updated']=now
+                except (OSError,subprocess.SubprocessError,IndexError):
+                    pass
+            started_nix=int(job.get('start',task['queued']))
+            end_nix=job.get('end')
+            st['nix_live']=dict(
+                id='rins-'+rev[:12],
+                job=nix_job_name,
+                rev=rev,
+                state=state,
+                started=started_nix,
+                deadline=started_nix+180*60,
+                end=end_nix,
+                updated=(nprog or {}).get('updated',now),
+                machine='e2-standard-8',
+                hourly_jpy=round(cold.HOURLY_USD*155),
+                phase='done' if state=='ready' else 'failed' if state=='failed' else 'publishing' if state=='publishing' else (nprog or {}).get('phase','preparing'),
+                step=(nprog or {}).get('step',0),
+                total=(nprog or {}).get('total',0),
+                percent=100.0 if state=='ready' else (nprog or {}).get('percent',0.0),
+                eta_seconds=0 if state=='ready' else (nprog or {}).get('eta_seconds'),
+                derivations=(nprog or {}).get('derivations',0),
+                fetches=(nprog or {}).get('fetches',0),
+                built=(nprog or {}).get('built',0),
+                fetched=(nprog or {}).get('fetched',0),
+                exported=(nprog or {}).get('exported',0),
+                log=(nprog or {}).get('log',[]),
+            )
+st['quota']=dict(
+    reset_date=next_reset_date(now),
+    total_jpy=nix_q['total_jpy']+cef_total_jpy,
+    used_jpy=nix_q['used_jpy']+cef_used_count*300,
+    locked_jpy=nix_locked_jpy+cef_locked_jpy,
+    nix=dict(total_jpy=nix_q['total_jpy'],used_jpy=nix_q['used_jpy'],locked_jpy=nix_locked_jpy,
+             unit_jpy=nix_q['unit_jpy'],used_count=nix_q['used_count'],limit_count=nix_q['limit_count']),
+    cef=dict(total_jpy=cef_total_jpy,used_jpy=cef_used_count*300,locked_jpy=cef_locked_jpy,
+             unit_jpy=300,used_count=cef_used_count,limit_count=cef_limit_count),
+)
 st['artifacts']=sorted(artifacts,key=lambda row:row['ts'],reverse=True)
 st['runs']=sorted(runs,key=lambda run:run['ts'],reverse=True)
 inventory=root/'nix-inventory.json'

@@ -123,7 +123,26 @@ def publish(root,work,source):
         path=cache/name
         return match(index,name,digest(path),path.stat().st_size)
     before=drive.index('')
-    for name in infos: confirmed(before,name)
+    def parse_narinfo(text):
+        return dict(line.split(': ',1) for line in text.splitlines() if ': ' in line and not line.startswith('Sig: '))
+    def compatible_existing(name):
+        raw=command('rclone','cat',drive.base+'/'+name)+'\n'
+        existing=parse_narinfo(raw)
+        local=parse_narinfo((cache/name).read_text())
+        for key_field in ('StorePath','NarHash','NarSize','References'):
+            check(existing.get(key_field,'')==local.get(key_field,''),'Drive object conflict: '+name)
+        blob=existing.get('URL','').removeprefix('nar/')
+        check(existing.get('URL','').startswith('nar/') and match(index,blob,decode(existing['FileHash']).hex(),int(existing['FileSize'])),'Drive object conflict: '+name)
+        check(any(line.startswith('Sig: '+PUB.split(':')[0]+':') for line in raw.splitlines()),'Drive object conflict: '+name)
+        (cache/name).write_text(raw)
+        sp.run(['nix','store','verify','--store',cache.as_uri(),'--no-contents','--sigs-needed','1',
+                '--option','trusted-public-keys',PUB,local['StorePath']],check=True)
+    for name in infos:
+        if name in before:
+            path=cache/name
+            if before[name]['sha']!=digest(path) or before[name]['size']!=path.stat().st_size:
+                compatible_existing(name)
+        confirmed(before,name)
     if any(name!=top and name not in before for name in infos):
         sp.run(['rclone','copy',str(cache),drive.base,'--immutable','--checksum','--transfers','8',
                 '--filter','- /'+top,'--filter','+ /*.narinfo','--filter','- **'],check=True)

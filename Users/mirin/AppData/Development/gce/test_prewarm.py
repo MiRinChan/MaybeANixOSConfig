@@ -139,3 +139,26 @@ class NarIntegrity(unittest.TestCase):
                 n.run(rev)
                 create.assert_not_called()
                 self.assertEqual(n.read(record)['status'],'ready')
+
+    def test_parse_nix_log_and_reset_date(self):
+        import datetime as dt
+        import nix_prewarm as n
+        dec=int(dt.datetime(2026,12,14,22,0,tzinfo=n.TZ).timestamp())
+        self.assertEqual(n.next_reset_date(dec),'2027-01-01')
+        jan=int(dt.datetime(2027,1,5,10,0,tzinfo=n.TZ).timestamp())
+        self.assertEqual(n.next_reset_date(jan),'2027-02-01')
+        sample="\n".join([
+            "these 2 derivations will be built:",
+            "these 2 paths will be fetched (10 MiB download):",
+            "copying path '/nix/store/"+"a"*32+"-foo-1.0' from 'https://cache.nixos.org'...",
+            "building '/nix/store/"+"b"*32+"-bar-2.0.drv'...",
+            "copying path '/nix/store/"+"c"*32+"-baz-3.0' to 'file:///home/builder/forge-nar/cache'...",
+        ])
+        prog=n.parse_nix_log(sample,started=dec-600,now=dec,total_closure=10)
+        self.assertEqual(prog['phase'],'exporting')
+        self.assertEqual(prog['built'],1)
+        self.assertEqual(prog['fetched'],1)
+        self.assertEqual(prog['exported'],1)
+        self.assertEqual([row[2] for row in prog['log']],['FETCH','BUILD','EXPORT'])
+        self.assertGreater(prog['percent'],80.0)
+        self.assertIsNotNone(prog['eta_seconds'])

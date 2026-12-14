@@ -123,7 +123,7 @@ python3 shards.py restore "$HOME/cef-recovery" --state "$HOME/.local/state/gce-b
 
 本机Attic服务只监听127.0.0.1:17892。forge缓存允许回环读取，上传需要本机签发的30分钟令牌。构建机拿不到签名密钥。使用`gce-build cached .#package`在本机按需添加Attic和Drive及其公钥。临时Nix构建使用相同的读取配置。系统仍保留原有公共缓存源。Attic服务配置、数据库、签名材料和分块数据保存在~/.local/state/gce-build/attic，权限0700。迁移时需要安全保留该目录，勿上传到公开仓库。
 
-Nix输出先在本机推送至Attic并验签，Drive仍保留独立签名的标准二进制缓存。页面上的完整验证时间由nix_inventory.py生成。避免自动反复下载全部历史NAR。
+Nix输出先在本机推送至Attic并验证签名，Drive仍保留独立签名的标准二进制缓存。页面上的完整验证时间由nix_inventory.py生成。避免自动反复下载全部历史NAR。
 
 ## 获取构建产物
 

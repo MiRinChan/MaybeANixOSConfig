@@ -58,7 +58,7 @@ class HelperTests(unittest.TestCase):
 class ControllerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fake_dotool = FakeDotool()
-        self.ctrl = server.DesktopController(dotool=self.fake_dotool)
+        self.ctrl = server.DesktopController(dotool=self.fake_dotool, osd_enabled=False)
         self.ctrl.state = server.ScreenState(image_width=1000, image_height=500)
 
     def test_mouse_click_and_double_click(self) -> None:
@@ -117,6 +117,19 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(meta["image_height"], 300)
         self.assertEqual(meta["cropped_region"], [100, 100, 500, 400])
         self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_osd_invokes_dbus_send(self) -> None:
+        ctrl = server.DesktopController(dotool=self.fake_dotool, osd_enabled=True)
+        with (
+            mock.patch.object(server.shutil, "which", return_value="/run/current-system/sw/bin/dbus-send"),
+            mock.patch.object(server.subprocess, "Popen") as mock_popen,
+        ):
+            ctrl.mouse_click(500, 250)
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args[0][0]
+        self.assertIn("org.kde.osdService.showText", cmd)
+        self.assertIn("string:input-mouse", cmd)
+        self.assertTrue(any("Computer Use · 左键点击" in arg for arg in cmd))
 
 
 class McpProtocolTests(unittest.TestCase):

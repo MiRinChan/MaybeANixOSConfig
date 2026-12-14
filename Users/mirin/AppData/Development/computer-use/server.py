@@ -219,10 +219,49 @@ class DotoolRunner:
 class DesktopController:
     """High-level KDE Plasma 6 Wayland desktop automation controller."""
 
-    def __init__(self, dotool: DotoolRunner | None = None) -> None:
+    def __init__(
+        self,
+        dotool: DotoolRunner | None = None,
+        *,
+        osd_enabled: bool | None = None,
+    ) -> None:
         self.dotool = dotool or DotoolRunner()
         self.state = ScreenState()
+        if osd_enabled is None:
+            self.osd_enabled = os.environ.get("COMPUTER_USE_OSD", "1").lower() not in {
+                "0",
+                "false",
+                "no",
+                "off",
+            }
+        else:
+            self.osd_enabled = osd_enabled
         SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+    def show_osd(self, icon: str, text: str) -> None:
+        """Show a non-intrusive KDE Plasma OSD pill via org.kde.osdService.showText."""
+        if not self.osd_enabled:
+            return
+        exe = shutil.which("dbus-send")
+        if not exe:
+            return
+        try:
+            subprocess.Popen(
+                [
+                    exe,
+                    "--session",
+                    "--type=method_call",
+                    "--dest=org.kde.plasmashell",
+                    "/org/kde/osdService",
+                    "org.kde.osdService.showText",
+                    f"string:{icon}",
+                    f"string:Computer Use · {text}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
 
     def _run_cmd(
         self,
@@ -349,12 +388,14 @@ class DesktopController:
             active = self.get_active_window_info()
             if active:
                 meta["active_window"] = active
+            self.show_osd("spectacle", f"已截屏 ({img.width}×{img.height})")
             return png_bytes, meta
         finally:
             raw_path.unlink(missing_ok=True)
 
     def mouse_move(self, x: float, y: float, *, space: str = "screenshot") -> dict[str, Any]:
         nx, ny = to_normalized_coords(x, y, space, self.state)
+        self.show_osd("input-mouse", f"移动鼠标 ({int(round(x))}, {int(round(y))})")
         self.dotool.send([f"mouseto {nx:.6f} {ny:.6f}"])
         self.state.last_x_norm = nx
         self.state.last_y_norm = ny
@@ -374,6 +415,9 @@ class DesktopController:
         if not 1 <= clicks <= 3:
             raise ValueError("clicks must be between 1 and 3")
         nx, ny = to_normalized_coords(x, y, space, self.state)
+        btn_label = {"left": "左键", "right": "右键", "middle": "中键"}[button]
+        click_label = {1: "点击", 2: "双击", 3: "三击"}[clicks]
+        self.show_osd("input-mouse", f"{btn_label}{click_label} ({int(round(x))}, {int(round(y))})")
         cmds = [f"mouseto {nx:.6f} {ny:.6f}"]
         for idx in range(clicks):
             cmds.append(f"click {button}")
@@ -405,6 +449,10 @@ class DesktopController:
         steps = max(2, min(60, int(steps)))
         sx, sy = to_normalized_coords(start_x, start_y, space, self.state)
         ex, ey = to_normalized_coords(end_x, end_y, space, self.state)
+        self.show_osd(
+            "input-mouse",
+            f"拖拽 ({int(round(start_x))}, {int(round(start_y))}) → ({int(round(end_x))}, {int(round(end_y))})",
+        )
 
         cmds = [f"mouseto {sx:.6f} {sy:.6f}", "sleep 0.03", f"buttondown {button}"]
         for i in range(1, steps + 1):
@@ -435,6 +483,8 @@ class DesktopController:
         if direction not in VALID_DIRECTIONS:
             raise ValueError(f"Invalid direction {direction!r}; expected {sorted(VALID_DIRECTIONS)}")
         amount = max(1, min(100, int(amount)))
+        dir_label = {"up": "向上", "down": "向下", "left": "向左", "right": "向右"}[direction]
+        self.show_osd("input-mouse", f"{dir_label}滚动 ×{amount}")
         cmds: list[str] = []
         if x is not None and y is not None:
             nx, ny = to_normalized_coords(x, y, space, self.state)
@@ -478,12 +528,14 @@ class DesktopController:
         if use_keystroke:
             if "\n" in text or "\r" in text:
                 raise ValueError("keystroke method does not support newlines; use method='clipboard'")
+            self.show_osd("input-keyboard", f"输入文本 ({len(text)} 字)" + (" + 回车" if submit else ""))
             cmds = [f"type {text}"]
             if submit:
                 cmds.append("key enter")
             self.dotool.send(cmds)
             actual_method = "keystroke"
         else:
+            self.show_osd("input-keyboard", f"粘贴文本 ({len(text)} 字)" + (" + 回车" if submit else ""))
             self.clipboard_set(text)
             chord = normalize_key_chord(paste_shortcut)
             cmds = ["sleep 0.04", f"key {chord}"]
@@ -497,6 +549,8 @@ class DesktopController:
     def press_key(self, key: str, *, repeat: int = 1) -> dict[str, Any]:
         repeat = max(1, min(50, int(repeat)))
         chord = normalize_key_chord(key)
+        suffix = f" ×{repeat}" if repeat > 1 else ""
+        self.show_osd("input-keyboard", f"按键 {chord}{suffix}")
         cmds: list[str] = []
         for idx in range(repeat):
             cmds.append(f"key {chord}")
@@ -537,6 +591,7 @@ class DesktopController:
             target_id = matches[0]
         self._run_cmd(["kdotool", "windowactivate", target_id], timeout=5.0)
         title = self._run_cmd(["kdotool", "getwindowname", target_id], check=False, timeout=3.0).stdout.strip()
+        self.show_osd("preferences-system-windows", f"切换窗口: {title or target_id}")
         return {"ok": True, "window_id": target_id, "title": title}
 
     def health_check(self) -> dict[str, Any]:
@@ -545,11 +600,12 @@ class DesktopController:
             "wayland_display": os.environ.get("WAYLAND_DISPLAY", ""),
             "xdg_runtime_dir": os.environ.get("XDG_RUNTIME_DIR", ""),
             "xdg_current_desktop": os.environ.get("XDG_CURRENT_DESKTOP", ""),
+            "osd_enabled": self.osd_enabled,
             "uinput_exists": uinput_path.exists(),
             "uinput_rw": os.access(uinput_path, os.R_OK | os.W_OK),
             "binaries": {
                 name: shutil.which(name)
-                for name in ("spectacle", "dotool", "kdotool", "wl-copy", "wl-paste")
+                for name in ("spectacle", "dotool", "kdotool", "wl-copy", "wl-paste", "dbus-send")
             },
         }
 

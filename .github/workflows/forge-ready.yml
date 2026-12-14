@@ -1,0 +1,19 @@
+name: Forge candidate
+run-name: Forge rins ${{ github.sha }}
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  notify:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Announce immutable revision to Forge
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          echo "Forge candidate for rins at \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"

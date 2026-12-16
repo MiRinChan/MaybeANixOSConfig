@@ -293,7 +293,7 @@ for target in root.glob('build-*/nix-target.json'):
            None,labels,status)
 queue=root/'prewarm'
 pending=queue/'pending.json'
-from nix_prewarm import allowance as nix_allowance, calc_lock_jpy, quota_summary as nix_quota_summary, parse_nix_log, next_reset_date
+from nix_prewarm import allowance as nix_allowance, calc_lock_jpy, quota_summary as nix_quota_summary, parse_nix_log, build_progress, next_reset_date
 try:
     proj_cfg=json.loads((root/'project.json').read_text())
 except (OSError,ValueError):
@@ -390,7 +390,15 @@ if pending.exists():
                 except (OSError,subprocess.SubprocessError,IndexError):
                     pass
             rich_nix=extract_nix_log(root,rev,job,nwork,live_raw=live_raw,limit=450)
-            merged_log=rich_nix['log'] if len(rich_nix['log'])>=len((nprog or {}).get('log',[])) else (nprog or {}).get('log',[])
+            progress_log=(nprog or {}).get('log',[])
+            if state in ('building','publishing') and progress_log:
+                merged_log=progress_log
+            else:
+                merged_log=max((rich_nix['log'],progress_log),key=len)
+            # Also normalize snapshots produced by an already running worker.
+            if nprog and state=='building' and nprog.get('phase')=='building':
+                counts=[nprog.get(k,0) for k in ('derivations','fetches','built','fetched')]
+                nprog.update(percent=build_progress(*counts),step=counts[2],total=counts[0],eta_seconds=None)
             started_nix=int(job.get('start',task['queued']))
             end_nix=job.get('end')
             st['nix_live']=dict(

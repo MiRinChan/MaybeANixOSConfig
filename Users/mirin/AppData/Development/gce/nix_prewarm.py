@@ -37,6 +37,13 @@ def next_reset_date(now):
     year,month=(cur.year+1,1) if cur.month==12 else (cur.year,cur.month+1)
     return f'{year:04d}-{month:02d}-01'
 
+def build_progress(derivs,fetches,built,fetched):
+    # Nix emits starts, not completions. Reserve credit for work still in flight.
+    if not derivs or built>derivs:
+        return None
+    downloads=min(fetched,fetches)/fetches if fetches else float(built>0)
+    return round(5+15*downloads+50*built/(derivs+1),1)
+
 def parse_nix_log(text,started=None,now=None,total_closure=0,limit=400):
     """Extract structured progress, phase, ETA, and comprehensive log rows from nix build/copy output."""
     derivs=0
@@ -46,11 +53,12 @@ def parse_nix_log(text,started=None,now=None,total_closure=0,limit=400):
         if not line: continue
         m=re.match(r'^these (\d+) derivations will be built:',line)
         if m: derivs=int(m[1]); continue
+        if line.startswith('this derivation will be built:'): derivs=1; continue
         m=re.match(r'^these (\d+) paths will be fetched',line)
         if m: fetches=int(m[1]); continue
         if line.startswith('this path will be fetched'): fetches=max(fetches,1)
     events=parse_nix_lines(text)
-    built=sum(r[2]=='BUILD' for r in events)
+    built=len({r[4] or r[3] for r in events if r[2]=='BUILD'})
     fetched=sum(r[2]=='FETCH' for r in events)
     exported=sum(r[2]=='EXPORT' for r in events)
     exporting=exported>0
@@ -61,19 +69,19 @@ def parse_nix_log(text,started=None,now=None,total_closure=0,limit=400):
         pct=min(95.0,80.0+15.0*(exported/max(total,1))) if total else 85.0
     elif derivs or fetches or built or fetched:
         phase='building'
-        total=max(derivs+fetches,built+fetched)
-        step=built+fetched
-        pct=min(79.9,80.0*(step/max(total,1))) if total else 5.0
+        total=derivs
+        step=built
+        pct=build_progress(derivs,fetches,built,fetched)
     else:
         phase='preparing'
         total=0
         step=0
         pct=2.0
     eta=None
-    if started is not None and now is not None and 5.0<=pct<99.5:
+    if phase=='exporting' and started is not None and now is not None and 5.0<=pct<99.5:
         elapsed=max(1.0,now-started)
         eta=int(round(elapsed*(100.0-pct)/pct))
-    return dict(phase=phase,step=step,total=total,percent=round(pct,1),eta_seconds=eta,
+    return dict(phase=phase,step=step,total=total,percent=round(pct,1) if pct is not None else None,eta_seconds=eta,
                 derivations=derivs,fetches=fetches,built=built,fetched=fetched,exported=exported,
                 log=prioritize(events,limit))
 

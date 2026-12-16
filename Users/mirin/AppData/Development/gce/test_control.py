@@ -46,3 +46,28 @@ class TestControl(unittest.TestCase):
                 self.assertEqual(args[args.index('cef')+1:args.index('--create')],['8127','--profile','cef-e2-cold'])
                 self.assertIn('--budget-digest',args)
                 self.assertNotIn('--web-id',args)
+
+    def test_dynamic_minutes_stop_and_trial_reset(self):
+        import tempfile,json,time
+        from pathlib import Path
+        import control
+        from nix_prewarm import calc_lock_jpy
+        self.assertEqual((calc_lock_jpy(60),calc_lock_jpy(180),calc_lock_jpy(360)),(150,300,525))
+        job='build-'+'1'*16
+        validate(dict(id='b'*24,created=100,job=job,action='start',profile='cef-e2-cold',branch='8200',minutes=240),job,110)
+        validate(dict(id='b'*24,created=100,job=job,action='start',profile='cef-e2-cold',branch='158.0.7',minutes=180),job,110)
+        validate(dict(id='b'*24,created=100,job=job,action='stop',target='nix'),job,110)
+        validate(dict(id='b'*24,created=100,job=job,action='reset_quota'),job,110)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cfg=dict(project='p',billing='b')
+            now=1797300000
+            (root/'board-policy.json').write_text(json.dumps(dict(cfg,trial_confirmed=True,verified=now-500,expires=now+90*86400,limit=900,credit=1200)))
+            pool=root/'prewarm/nix-gce'; pool.mkdir(parents=True)
+            (pool/'policy.json').write_text(json.dumps(dict(cfg,trial_confirmed=True,currency='JPY',verified=now-500,expires=now+90*86400,limit=3000,credit=15000)))
+            (root/'web-aaa.reserved').write_text('{"cap":300}')
+            (pool/'2026-12-0.reserved').write_text('{"cap":750}')
+            with patch.object(control,'ROOT',root),patch.object(control.sp,'run',return_value=type('R',(),{'returncode':1})()):
+                self.assertEqual(control.reset_trial_quota(cfg,now),2)
+                self.assertEqual(control.cef_spent_jpy(root),0)
+                self.assertEqual(list(pool.glob('*.reserved')),[])

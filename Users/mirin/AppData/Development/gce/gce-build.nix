@@ -80,7 +80,7 @@ in {
     };
     Service = {
       Type = "oneshot";
-      Environment = "PATH=${pkgs.lib.makeBinPath [pkgs.openssh pkgs.systemd pkgs.git pkgs.google-cloud-sdk pkgs.rclone pkgs.coreutils pkgs.gnutar pkgs.nix pkgs.zstd]}";
+      Environment = "PATH=${pkgs.lib.makeBinPath [pkgs.openssh pkgs.systemd pkgs.git pkgs.google-cloud-sdk pkgs.attic-client pkgs.attic-server pkgs.rclone pkgs.coreutils pkgs.gnutar pkgs.nix pkgs.zstd]}";
       ExecStart = "${pkgs.python3}/bin/python3 -B ${src}/control.py";
       TimeoutStartSec = 360;
       UMask = "0077";

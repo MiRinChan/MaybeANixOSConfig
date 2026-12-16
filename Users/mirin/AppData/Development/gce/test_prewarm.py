@@ -162,3 +162,51 @@ class NarIntegrity(unittest.TestCase):
         self.assertEqual([row[2] for row in prog['log']],['FETCH','BUILD','EXPORT'])
         self.assertGreater(prog['percent'],80.0)
         self.assertIsNotNone(prog['eta_seconds'])
+
+    def test_lightweight_skips_gce_and_partial_closure(self):
+        import builder,nix_prewarm,nar_drive
+        self.assertFalse(nix_prewarm.is_heavy(dict(structuredAttrs=dict(preferLocalBuild=True))))
+        self.assertFalse(nix_prewarm.is_heavy(dict(env=dict(dontBuild='1'))))
+        self.assertFalse(nix_prewarm.is_heavy(dict(env=dict(stdenv='/nix/store/x-stdenv-linux-no-cc'))))
+        self.assertTrue(nix_prewarm.is_heavy(dict(env=dict(stdenv='/nix/store/x-stdenv-linux'))))
+        raw=b'\x12\x34'*16
+        self.assertEqual(nar_drive.decode('sha256:'+nar_drive.encode(raw)),raw)
+        top='/nix/store/'+'a'*32+'-nixos-system-rins-test'
+        dep='/nix/store/'+'b'*32+'-glibc'
+        h=nar_drive.encode(b'\0'*32)
+        meta=f'StorePath: {top}\nURL: nar/{h}.nar.zst\nCompression: zstd\nFileHash: sha256:{h}\nFileSize: 1\nNarHash: sha256:{h}\nNarSize: 3\nReferences: {Path(dep).name}\n'
+        closure={top:dict(narHash='sha256-'+'A'*43+'=',narSize=3,references=[dep]),
+                 dep:dict(narHash='sha256-'+'A'*43+'=',narSize=3,references=[])}
+        paths,_=nar_drive.validate({Path(top).name[:32]+'.narinfo':meta},closure,top,skipped={dep})
+        self.assertEqual(set(paths),{top})
+        with tempfile.TemporaryDirectory() as tmp:
+            rev='a'*40
+            root=Path(tmp); state=root/'prewarm'; state.mkdir(); work=root/('local-'+'2'*16); work.mkdir()
+            n.save(work/'cleaned.json',dict(mode='local',revision=rev))
+            with patch.object(n,'STATE',state),patch.object(n,'head',return_value=rev), \
+                 patch.object(n,'check_signal',return_value=9), \
+                 patch.object(nix_prewarm,'expected_path',return_value=top), \
+                 patch.object(nix_prewarm,'heavy_derivations',return_value=[]), \
+                 patch.object(nix_prewarm,'allowance') as allow, \
+                 patch.object(builder,'provision') as prov, \
+                 patch.object(nix_prewarm,'build_local',return_value=work), \
+                 patch.object(nar_drive,'publish',return_value=dict(outputs={top:1},caches=[dict(mode='metadata')])):
+                n.run(rev)
+                allow.assert_not_called()
+                prov.assert_not_called()
+                rec=n.read(state/'runs'/(rev+'.json'))
+                self.assertEqual((rec['status'],rec['mode'],rec['local_job']),('ready','local',work.name))
+
+    def test_rich_log_extraction_and_categorization(self):
+        import log_extract as le
+        sample="\n".join([
+            "evaluation warning: deprecated option",
+            "copying path '/nix/store/"+"a"*32+"-pkg-1.0' from 'https://cache.nixos.org'...",
+            "building '/nix/store/"+"b"*32+"-drv-2.0.drv'...",
+            "drv-2.0> [1/4] Compiling src/main.c",
+            "drv-2.0> src/main.c:9:2: error: fatal failure",
+        ])
+        rows=le.parse_nix_lines(sample)
+        self.assertEqual([r[2] for r in rows],['WARN','FETCH','BUILD','LOG','ERROR'])
+        counts=le.summarize_counts(rows)
+        self.assertEqual((counts['issue'],counts['cache'],counts['build'],counts['log']),(2,1,1,1))

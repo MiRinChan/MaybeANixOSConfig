@@ -1,14 +1,19 @@
 """Only a manually selected, current GitHub revision can spend the rins pool."""
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import subprocess as sp
 import time
 from urllib.parse import urlencode
 
+from attic_cache import KEY,options
+from log_extract import append_event,parse_nix_lines,prioritize,read_events
+from nix_inventory import PUB
 import nix_publish
 import nix_remote
 import nar_drive
@@ -19,48 +24,36 @@ UNIT=750
 LIMIT=4
 GIB=2**30
 USD_JPY=155
+DRV=re.compile(r'/nix/store/[a-z0-9]{32}-[A-Za-z0-9+._?=-]+\.drv')
+
+def calc_lock_jpy(minutes):
+    minutes=int(minutes)
+    if not 30<=minutes<=360:
+        raise ValueError('Duration must be between 30 and 360 minutes')
+    return 75+(minutes*75+59)//60
 
 def next_reset_date(now):
     cur=dt.datetime.fromtimestamp(now,TZ)
     year,month=(cur.year+1,1) if cur.month==12 else (cur.year,cur.month+1)
     return f'{year:04d}-{month:02d}-01'
 
-def parse_nix_log(text,started=None,now=None,total_closure=0):
-    """Extract structured progress, phase, ETA, and recent log rows from nix build/copy output."""
+def parse_nix_log(text,started=None,now=None,total_closure=0,limit=400):
+    """Extract structured progress, phase, ETA, and comprehensive log rows from nix build/copy output."""
     derivs=0
     fetches=0
-    built=0
-    fetched=0
-    exported=0
-    exporting=False
-    events=[]
     for raw in text.splitlines():
         line=raw.strip()
         if not line: continue
         m=re.match(r'^these (\d+) derivations will be built:',line)
-        if m:
-            derivs=int(m[1])
-            continue
+        if m: derivs=int(m[1]); continue
         m=re.match(r'^these (\d+) paths will be fetched',line)
-        if m:
-            fetches=int(m[1])
-            continue
-        m=re.match(r"^building '/nix/store/[a-z0-9]{32}-([^']+)'",line)
-        if m:
-            built+=1
-            events.append(['','S','BUILD',m[1].removesuffix('.drv')[:165]])
-            continue
-        m=re.match(r"^copying path '/nix/store/[a-z0-9]{32}-([^']+)' from ",line)
-        if m:
-            fetched+=1
-            events.append(['','F','FETCH',m[1][:165]])
-            continue
-        m=re.match(r"^copying path '/nix/store/[a-z0-9]{32}-([^']+)' to 'file:///home/builder/forge-nar/cache'",line)
-        if m:
-            exporting=True
-            exported+=1
-            events.append(['','F','EXPORT',m[1][:165]])
-            continue
+        if m: fetches=int(m[1]); continue
+        if line.startswith('this path will be fetched'): fetches=max(fetches,1)
+    events=parse_nix_lines(text)
+    built=sum(r[2]=='BUILD' for r in events)
+    fetched=sum(r[2]=='FETCH' for r in events)
+    exported=sum(r[2]=='EXPORT' for r in events)
+    exporting=exported>0
     if exporting:
         phase='exporting'
         total=max(total_closure,exported,derivs+fetches)
@@ -82,45 +75,69 @@ def parse_nix_log(text,started=None,now=None,total_closure=0):
         eta=int(round(elapsed*(100.0-pct)/pct))
     return dict(phase=phase,step=step,total=total,percent=round(pct,1),eta_seconds=eta,
                 derivations=derivs,fetches=fetches,built=built,fetched=fetched,exported=exported,
-                log=events[-80:])
+                log=prioritize(events,limit))
+
+def spent_amount(path,default=UNIT):
+    try:
+        data=json.loads(path.read_text())
+        if isinstance(data,dict) and isinstance(data.get('cap'),int) and data['cap']>0:
+            return data['cap']
+    except (OSError,ValueError):
+        pass
+    return default
 
 def quota_summary(root,config,now):
     pool=root/'prewarm'/'nix-gce'
     policy=read(pool/'policy.json')
     month=dt.datetime.fromtimestamp(now,TZ).strftime('%Y-%m')
-    spent=list(pool.glob('????-??-*.reserved'))
-    used_count=sum(p.name.startswith(month+'-') for p in spent)
+    spent=sorted(pool.glob('????-??-*.reserved'))
+    month_files=[p for p in spent if p.name.startswith(month+'-')]
+    used_count=len(month_files)
     limit_jpy=policy.get('limit',LIMIT*UNIT) if policy else LIMIT*UNIT
-    limit_count=max(1,limit_jpy//UNIT)
-    used_jpy=used_count*UNIT
+    limit_count=max(1,limit_jpy//300)
+    used_jpy=sum(spent_amount(p,UNIT) for p in month_files)
+    trial_active=bool(policy and policy.get('trial_confirmed') is True and now<policy.get('expires',0))
     return dict(month=month,reset_date=next_reset_date(now),total_jpy=limit_jpy,
-                used_jpy=used_jpy,unit_jpy=UNIT,used_count=used_count,limit_count=limit_count,
-                remaining=max(0,limit_count-used_count))
+                used_jpy=used_jpy,unit_jpy=calc_lock_jpy(180),used_count=used_count,limit_count=limit_count,
+                remaining=max(0,(limit_jpy-used_jpy)//calc_lock_jpy(30)),
+                avail_jpy=max(0,limit_jpy-used_jpy),trial_active=trial_active)
 
-def allowance(root,config,now):
+def allowance(root,config,now,minutes=None):
     pool=root/'prewarm'/'nix-gce'
     policy=read(pool/'policy.json')
     month=dt.datetime.fromtimestamp(now,TZ).strftime('%Y-%m')
-    spent=list(pool.glob('????-??-*.reserved'))
-    used=sum(p.name.startswith(month+'-') for p in spent)
+    spent=sorted(pool.glob('????-??-*.reserved'))
+    month_files=[p for p in spent if p.name.startswith(month+'-')]
+    used=len(month_files)
+    custom=minutes is not None
+    mins=int(minutes) if custom else 180
+    cap=calc_lock_jpy(mins) if custom else UNIT
+    spent_total=sum(spent_amount(p,UNIT) for p in spent)
+    month_spent=sum(spent_amount(p,UNIT) for p in month_files)
     if (not policy or not all(policy.get(k)==config[k] for k in ('project','billing'))
             or policy.get('trial_confirmed') is not True or not policy['verified']<=now<policy['expires']-7*3600
             or policy.get('currency')!='JPY' or policy.get('limit')!=3000
-            or policy['credit']-len(spent)*UNIT<2*UNIT or used>=LIMIT):
+            or policy['credit']-spent_total<2*cap
+            or month_spent+cap>policy['limit']
+            or (not custom and used>=LIMIT)):
         raise ValueError('Nix monthly allowance exhausted or expired')
+    rem=max(0,(policy['limit']-month_spent)//cap) if custom else (LIMIT-used)
     return dict(project=config['project'],billing=config['billing'],currency='JPY',zone='us-central1-a',
                 trial_confirmed=True,checked=policy['verified'],expires=policy['expires'],
-                credit=policy['credit']-len(spent)*UNIT,profile='small',minutes=180,
-                hourly=80,transfer=490,cap=UNIT,month=month,remaining=LIMIT-used)
+                credit=policy['credit']-spent_total,profile='small',minutes=mins,
+                hourly=70 if custom else 80,transfer=60 if custom else 490,cap=cap,month=month,remaining=rem)
 
-def reserve(root,config,rev,name,now):
-    b=allowance(root,config,now)
+def reserve(root,config,rev,name,now,minutes=None):
+    b=allowance(root,config,now,minutes=minutes)
     if not re.fullmatch('[a-f0-9]{40}',rev) or head()!=rev:
         raise ValueError('Master changed before allocation')
     task=read(root/'prewarm/pending.json')
     if task.get('rev')!=rev or not task.get('run_id'): raise ValueError('Missing action')
     b.update(revision=rev,job=name,reserved_at=now)
-    with (root/'prewarm/nix-gce'/(b['month']+'-'+str(LIMIT-b['remaining'])+'.reserved')).open('x') as f:
+    pool=root/'prewarm/nix-gce'
+    idx=len(list(pool.glob(b['month']+'-*.reserved')))
+    while (pool/f"{b['month']}-{idx}.reserved").exists(): idx+=1
+    with (pool/f"{b['month']}-{idx}.reserved").open('x') as f:
         json.dump(b,f)
     return b
 
@@ -136,6 +153,67 @@ def expected_path(rev):
         raise ValueError('Unexpected NixOS output')
     return path
 
+def is_heavy(drv_info):
+    attrs={**drv_info.get('env',{}),**drv_info.get('structuredAttrs',{})}
+    def flag(v): return v is True or v=='1'
+    fod=any('hash' in o for o in drv_info.get('outputs',{}).values()) or bool(attrs.get('outputHash'))
+    return not (fod or flag(attrs.get('preferLocalBuild')) or flag(attrs.get('dontBuild'))
+                or str(attrs.get('stdenv','')).endswith('-no-cc'))
+
+def heavy_derivations(rev):
+    proc=sp.run(['nix','build','--no-link','--dry-run','--json','--log-format','internal-json',
+                 '--no-write-lock-file','--no-update-lock-file','--option','allow-import-from-derivation','false',
+                 '--builders','',*options(),target(rev)],
+                capture_output=True,text=True,env=dict(os.environ,LC_ALL='C'),timeout=900)
+    if proc.returncode:
+        raise RuntimeError('Nix dry-run failed: '+proc.stderr[-1000:])
+    to_build=[]
+    for line in proc.stderr.splitlines():
+        if not line.startswith('@nix '): continue
+        ev=json.loads(line[5:])
+        if ev.get('action')!='msg': continue
+        msg=ev.get('msg','').strip()
+        if ev.get('level')==0 and DRV.fullmatch(msg):
+            to_build.append(msg)
+        elif ev.get('level') in (0,1) and re.search(
+                r'error:|failed to|unable to|disabling binary cache|not signed|could not|timed out',msg,re.I):
+            raise RuntimeError('Binary cache check failed during dry-run: '+msg)
+    if not to_build: return []
+    raw=json.loads(sp.check_output(['nix','derivation','show',*sorted(set(to_build))],text=True,timeout=300))
+    drvs=raw.get('derivations',raw)
+    return sorted(d for d,info in drvs.items() if is_heavy(info))
+
+def build_local(root,rev,output):
+    work=root/('local-'+secrets.token_hex(8))
+    work.mkdir()
+    started=int(time.time())
+    append_event(work,'I','EVAL','无未缓存重型派生，启用本机快速装配',f'目标输出: {output}')
+    save(work/'nix-progress.json',dict(phase='building',step=0,total=1,percent=20.0,eta_seconds=15,
+         updated=started,log=read_events(work)))
+    proc=sp.run(['nix','build','-L','--no-link','--print-out-paths','--no-write-lock-file',
+         '--no-update-lock-file','--option','allow-import-from-derivation','false',
+         '--builders','',*options(),target(rev)],capture_output=True,text=True,timeout=1800)
+    if proc.stderr:
+        (work/'nix.log').write_text(proc.stderr)
+    if proc.returncode:
+        append_event(work,'E','ERROR','本机 Nix 装配失败',proc.stderr[-1500:])
+        raise RuntimeError('Local Nix build failed: '+proc.stderr[-500:])
+    lines=[x.strip() for x in proc.stdout.splitlines() if x.strip()]
+    built=lines[-1] if lines else ''
+    if built!=output:
+        raise ValueError('Local output path differs from evaluated path')
+    parsed=parse_nix_log(proc.stderr or '',started=started,now=int(time.time()))
+    append_event(work,'I','EXPORT','正在过滤公网与已有缓存，仅导出新增路径',output)
+    save(work/'nix-progress.json',dict(phase='publishing',step=1,total=1,percent=92.0,eta_seconds=15,
+         updated=int(time.time()),log=prioritize(read_events(work)+parsed['log'],400)))
+    total,stats=nar_drive.prepare_local(work,output)
+    save(work/'transfer.json',dict(paths=total,**stats))
+    save(work/'cleaned.json',dict(end=time.time(),mode='local',revision=rev))
+    append_event(work,'F','SKIP',f'已跳过 {stats.get("skipped",0)} 条公网或已有缓存路径',f'闭包总路径 {total} 条')
+    save(work/'nix-progress.json',dict(phase='done',step=total,total=total,percent=100.0,eta_seconds=0,
+         updated=int(time.time()),log=prioritize(read_events(work)+parsed['log'],400)))
+    return work
+
 def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
     def left():
         remaining=deadline-time.monotonic()
@@ -145,7 +223,13 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
     nix=Path(shutil.which('nix')).resolve()
     package=nix.parent.parent
     if not nix_publish.STORE.fullmatch(str(package)): raise ValueError('Nix CLI not pinned')
-    setup=nix_remote.SETUP.replace('install -y nix-bin','install -y nix-bin git ca-certificates')
+    subs=' '.join([*nar_drive.PUBLIC_SUBSTITUTERS,'http://127.0.0.1:17892/forge?priority=55','http://127.0.0.1:17891?priority=60'])
+    keys=' '.join([*nar_drive.PUBLIC_KEYS,KEY,PUB])
+    cache_cfg=(f"printf 'extra-substituters = {subs}\\nextra-trusted-public-keys = {keys}\\n' | sudo tee -a /etc/nix/nix.conf >/dev/null && "
+               "printf 'ClientAliveInterval 15\\nClientAliveCountMax 2\\n' | sudo tee /etc/ssh/sshd_config.d/forge.conf >/dev/null && "
+               "sudo systemctl reload ssh 2>/dev/null || true")
+    setup=nix_remote.SETUP.replace('install -y nix-bin','install -y nix-bin git ca-certificates').replace(
+        'sudo systemctl restart nix-daemon',cache_cfg+' && sudo systemctl restart nix-daemon')
     sp.run([*ssh,setup],check=True,timeout=left())
     sp.run([*ssh,nix_remote.VERIFY],check=True,timeout=left())
     sp.run(['nix','copy','--to',remote,'--substitute-on-destination',str(package)],check=True,timeout=left())
@@ -153,47 +237,75 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
     data=sp.check_output(['tar','-C',scripts,'-cf','-','drive.py','nar_guest.py'])
     sp.run([*ssh,'umask 077 && mkdir -p ~/forge-nar && tar -xf - -C ~/forge-nar'],input=data,
            check=True,timeout=left())
+    forward=None
+    def start_forward():
+        nonlocal forward
+        if reconnect is None: return
+        stop_forward()
+        forward=sp.Popen([*ssh,'-N','-oServerAliveInterval=15','-oServerAliveCountMax=2',
+                          '-R','127.0.0.1:17891:127.0.0.1:17891','-R','127.0.0.1:17892:127.0.0.1:17892'],
+                         stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    def stop_forward():
+        nonlocal forward
+        if forward and forward.poll() is None:
+            forward.terminate()
+            try: forward.wait(timeout=3)
+            except sp.TimeoutExpired: forward.kill()
+        forward=None
     # The build command runs over SSH, including preferLocalBuild derivations.
-    # Only public source and the matching Nix runtime are sent to the guest.
+    # Public caches are pulled directly; private caches are read-only reverse-forwarded without credentials.
     base=['sudo',str(nix),'--extra-experimental-features','nix-command flakes','--store','local']
-    cmd=shlex.join(base+['build','--builders','','--max-jobs','4','--cores','2','--no-update-lock-file',
+    cmd=shlex.join(base+['build','-L','--fallback','--builders','','--max-jobs','4','--cores','2','--no-update-lock-file',
                           '--no-write-lock-file','--out-link','/home/builder/rins-result','--print-out-paths',target(rev)])
-    export=shlex.join(base+['copy','--to','file:///home/builder/forge-nar/cache?compression=zstd',output])
     script='mkdir -p ~/rins; cd ~/rins; if mkdir started 2>/dev/null; then nohup bash -c '+shlex.quote(
-        cmd+' >path 2>log && '+export+' >>log 2>&1 && sudo chown -R builder:builder /home/builder/forge-nar/cache; echo $? > exit.tmp; mv exit.tmp exit')+' </dev/null >/dev/null 2>&1 & fi'
-    for attempt in range(4):
-        try:
-            sp.run([*ssh,script],check=True,timeout=min(60,left()))
-            started_ts=int(time.time())
-            while True:
-                probe=sp.check_output([*ssh,
-                    'cd ~/rins && (if test -f exit; then echo "EXIT=$(cat exit)"; else echo "EXIT=running"; fi); '
-                    'echo "---LOG---"; tail -c 131072 ~/rins/log 2>/dev/null || true'],
-                    timeout=min(60,left()),text=True,errors='replace')
-                head_line,_,body=probe.partition('---LOG---\n')
-                status=head_line.strip().removeprefix('EXIT=')
-                prog=parse_nix_log(body,started=started_ts,now=int(time.time()))
-                prog['updated']=int(time.time())
-                save(work/'nix-progress.json',prog)
-                if status!='running': break
-                time.sleep(min(15,left()))
-            if status!='0':
-                sp.run([*ssh,'tail -c 5000 ~/rins/log'],timeout=min(30,left()))
-                raise ValueError('NixOS build failed on GCE')
-            if sp.check_output([*ssh,'cat ~/rins/path'],text=True,timeout=left()).strip()!=output:
-                raise ValueError('Cloud and local output paths differ')
-            closure=json.loads(sp.check_output([*ssh,shlex.join(base+['path-info','-r','--json','--json-format','1',output])],timeout=left()))
-            save(work/'nix-progress.json',dict(phase='publishing',step=len(closure),total=len(closure),
-                 percent=96.0,eta_seconds=60,updated=int(time.time()),
-                 log=[['','S','UPLOAD',f'正在签名并上传 {len(closure)} 条闭包路径到 Google Drive']]))
-            guest=[*ssh,'python3','-B','/home/builder/forge-nar/nar_guest.py','/home/builder/forge-nar/cache']
-            stats=nar_drive.prepare(guest,work,output,closure)
-            save(work/'transfer.json',dict(paths=len(closure),**stats))
-            save(work/'nix-progress.json',dict(phase='done',step=len(closure),total=len(closure),
-                 percent=100.0,eta_seconds=0,updated=int(time.time()),
-                 log=[['','F','UPLOAD',f'已验证并发布 {len(closure)} 条路径']]))
-            return [output]
-        except (sp.CalledProcessError,sp.TimeoutExpired):
-            if attempt==3 or nix_remote.connected(ssh): raise
-            left()
-            reconnect()
+        cmd+' >path 2>log; echo $? > exit.tmp; mv exit.tmp exit')+' </dev/null >/dev/null 2>&1 & fi'
+    try:
+        start_forward()
+        for attempt in range(4):
+            try:
+                if forward and forward.poll() is not None: start_forward()
+                sp.run([*ssh,script],check=True,timeout=min(60,left()))
+                started_ts=int(time.time())
+                body=''
+                while True:
+                    if forward and forward.poll() is not None: start_forward()
+                    probe=sp.check_output([*ssh,
+                        'cd ~/rins && (if test -f exit; then echo "EXIT=$(cat exit)"; else echo "EXIT=running"; fi); '
+                        'echo "---LOG---"; tail -c 524288 ~/rins/log 2>/dev/null || true'],
+                        timeout=min(60,left()),text=True,errors='replace')
+                    head_line,_,body=probe.partition('---LOG---\n')
+                    if body: (work/'nix.log').write_text(body)
+                    status=head_line.strip().removeprefix('EXIT=')
+                    prog=parse_nix_log(body,started=started_ts,now=int(time.time()))
+                    prog['log']=prioritize(read_events(work)+prog['log'],400)
+                    prog['updated']=int(time.time())
+                    save(work/'nix-progress.json',prog)
+                    if status!='running': break
+                    time.sleep(min(15,left()))
+                if status!='0':
+                    sp.run([*ssh,'tail -c 5000 ~/rins/log'],timeout=min(30,left()))
+                    append_event(work,'E','ERROR',f'云端 Nix 编译退出码 {status}',body[-1500:])
+                    raise ValueError('NixOS build failed on GCE')
+                if sp.check_output([*ssh,'cat ~/rins/path'],text=True,timeout=left()).strip()!=output:
+                    raise ValueError('Cloud and local output paths differ')
+                closure=json.loads(sp.check_output([*ssh,shlex.join(base+['path-info','-r','--json','--json-format','1',output])],timeout=left()))
+                prev_log=read(work/'nix-progress.json').get('log',[])
+                append_event(work,'I','EXPORT',f'编译完成，正在过滤 {len(closure)} 条闭包路径并导出新增 NAR',output)
+                save(work/'nix-progress.json',dict(phase='publishing',step=len(closure),total=len(closure),
+                     percent=96.0,eta_seconds=60,updated=int(time.time()),
+                     log=prioritize(prev_log+[['','S','UPLOAD','正在过滤公网与已有缓存并上传新增路径到 Google Drive','']],400)))
+                guest=[*ssh,'python3','-B','/home/builder/forge-nar/nar_guest.py','/home/builder/forge-nar/cache']
+                stats=nar_drive.prepare(guest,work,output,closure,nix_bin=str(nix))
+                save(work/'transfer.json',dict(paths=len(closure),**stats))
+                append_event(work,'F','SKIP',f'已跳过 {stats.get("skipped",0)} 条公网或已有缓存路径',f'新上传 {stats.get("new",0)} 条 NAR')
+                save(work/'nix-progress.json',dict(phase='done',step=len(closure),total=len(closure),
+                     percent=100.0,eta_seconds=0,updated=int(time.time()),
+                     log=prioritize(prev_log+[['','F','UPLOAD',f'已验证并上传 {stats.get("new",0)} 条新增 NAR（跳过 {stats.get("skipped",0)} 条）','']],400)))
+                return [output]
+            except (sp.CalledProcessError,sp.TimeoutExpired):
+                if attempt==3 or nix_remote.connected(ssh): raise
+                left()
+                reconnect()
+                start_forward()
+    finally:
+        stop_forward()

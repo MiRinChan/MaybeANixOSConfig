@@ -35,6 +35,12 @@ def plan(argv):
 
 def validate(args,b):
     if args.profile!=COLD: return
+    if getattr(args,'web_id',None) and b.get('authorized_pool') is True:
+        if (args.job!='cef' or args.zone!=ZONE or args.restore_gib!=0 or
+                not (30<=int(b.get('minutes',0))<=MINUTES) or b.get('branch')!=args.target or
+                b.get('profile')!=COLD or b.get('hourly',0)<70 or b.get('transfer',0)<60):
+            raise SystemExit('Invalid pooled cold E2 parameters')
+        return
     if (args.job!='cef' or args.web_id or args.zone!=ZONE or args.restore_gib!=0 or
             b.get('minutes')!=MINUTES or b.get('branch')!=args.target or
             b.get('profile')!=COLD or b.get('authorized_pool') or

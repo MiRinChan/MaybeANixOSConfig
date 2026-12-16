@@ -19,8 +19,61 @@ PROFILES = {
                  machines=['cef-e2','cef-e2-cold','c4'],depot=DEPOT,automate=AUTOMATE),
 }
 
+def custom_pins_path(root=None):
+    base = Path(root) if root else (Path.home() / '.local/state/gce-build')
+    return base / 'cef-pins.json'
+
+def all_profiles(root=None):
+    merged = dict(PROFILES)
+    p = custom_pins_path(root)
+    if p.is_file():
+        try:
+            for k, v in json.loads(p.read_text()).items():
+                if isinstance(v, dict) and 'cef' in v and 'chromium' in v:
+                    merged[k] = v
+        except ValueError:
+            pass
+    return merged
+
+def resolve_target(target, root=None):
+    import re
+    target = str(target).strip()
+    known = all_profiles(root)
+    if target in known:
+        PROFILES[target] = known[target]
+        return target, known[target]
+    import cef_watch
+    idx = cef_watch.versions()
+    if re.fullmatch(r'\d{4,5}', target):
+        matches = [(k, v) for k, v in idx.items() if cef_watch.VERSION.fullmatch(v)[4] == target]
+        if not matches:
+            raise ValueError(f'No upstream Linux64 stable CEF release found for branch {target}')
+        chosen = max(matches)[1]
+    else:
+        exact = [v for v in idx.values() if target in (v, v.split('+')[0])]
+        if len(exact) != 1:
+            raise ValueError(f'Specify an exact CEF branch or Linux64 stable version: {target}')
+        chosen = exact[0]
+    pin = cef_watch.resolve(chosen)
+    pin['machines'] = ['cef-e2', 'cef-e2-cold', 'c4']
+    branch = pin['chromium'].split('.')[2]
+    path = custom_pins_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved = {}
+    if path.is_file():
+        try: saved = json.loads(path.read_text())
+        except ValueError: saved = {}
+    saved[branch] = pin
+    tmp = path.with_suffix('.next')
+    tmp.write_text(json.dumps(saved, indent=2))
+    tmp.replace(path)
+    PROFILES[branch] = pin
+    return branch, pin
+
 def profile(branch,machine=None):
-    p=PROFILES.get(branch)
+    p=PROFILES.get(branch) or all_profiles().get(branch)
+    if p and branch not in PROFILES:
+        PROFILES[branch]=p
     if not p or (machine and machine not in p['machines']):
         raise SystemExit('Unsupported branch or machine. Run gce-build profiles')
     return p

@@ -35,6 +35,11 @@ def restore(outputs, endpoint, key, parent):
     return dict(endpoint=endpoint, key=key.split(':')[0], seconds=round(time.monotonic()-start,3))
 
 def mirror(src, dst, *filters):
+    if src.name != 'nar':
+        existing = set(sp.check_output(['rclone','lsf',dst,'--files-only'],text=True).splitlines())
+        for name in existing:
+            if name.endswith('.narinfo') or name == 'nix-cache-info':
+                (Path(src)/name).unlink(missing_ok=True)
     sp.run(['rclone','copy',src,dst,'--checksum','--immutable',*filters],check=True)
     sp.run(['rclone','check',src,dst,'--one-way','--download',*filters],check=True)
 
@@ -52,7 +57,7 @@ def publish(root, work, paths, drive, source):
     hashes = {p:sp.check_output(['nix','hash','path',p],text=True).strip() for p in paths}
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         cache = Path(tmp)/'cache'
-        sp.run(['nix','copy','--to',cache.as_uri()+'?secret-key='+str(key),*paths],check=True)
+        sp.run(['nix','copy','--to',cache.as_uri()+'?compression=zstd&secret-key='+str(key),*paths],check=True)
         infos = list(cache.glob('*.narinfo'))
         if not infos or not all('Sig: mirin-gce-1:' in p.read_text() for p in infos):
             raise ValueError('Missing local signatures')

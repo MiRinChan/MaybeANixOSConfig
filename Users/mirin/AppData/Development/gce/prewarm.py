@@ -66,54 +66,77 @@ def refresh():
     save(STATE/'pending.json',job)
     return job
 
-def run(expected):
+def run(expected,minutes=None):
     if not re.fullmatch('[a-f0-9]{40}',expected): raise SystemExit('Specify the full displayed revision')
+    if minutes is not None and not (30<=int(minutes)<=360):
+        raise SystemExit('Minutes must be between 30 and 360')
     job=sync()
     rev=job['rev']
     if rev!=expected or head()!=expected: raise SystemExit('Master changed. Review the new commit first.')
     if not job['run_id']: raise SystemExit('Waiting for GitHub Actions')
     record=STATE/'runs'/(rev+'.json')
     import builder,nix_prewarm,nar_drive
+    from log_extract import append_event
     from types import SimpleNamespace
     root=STATE.parent
     previous=read(record)
-    if previous.get('status')=='ready' and previous.get('cloud_job'):
+    prior_id=previous.get('cloud_job') or previous.get('local_job') or ''
+    if previous.get('status')=='ready' and prior_id:
         return
     job.update(start=time.time(),status='building')
+    if minutes is not None: job['minutes']=int(minutes)
     save(record,job)
     args=SimpleNamespace(job='nix',target=nix_prewarm.target(rev),create=True,profile='small',
-                         zone='us-central1-a',web_id=None,gce=False,rins_revision=rev)
+                         zone='us-central1-a',web_id=None,gce=False,rins_revision=rev,minutes=minutes)
+    def assign_job(name):
+        key='local_job' if name.startswith('local-') else 'cloud_job'
+        job[key]=name
+        job['mode']='local' if key=='local_job' else 'cloud'
+        return key
     try:
         if shutil.disk_usage(STATE).free<2*2**30: raise RuntimeError('Insufficient metadata space')
         with (root/'lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            prior=previous.get('cloud_job','')
-            work=root/prior if re.fullmatch('build-[0-9a-f]{16}',prior) else None
-            if (work and (work/'cleaned.json').is_file() and (work/'nar-plan.json').is_file()
-                    and read(work/'spent.json').get('revision')==rev):
+            work=root/prior_id if re.fullmatch(r'(?:build|local)-[0-9a-f]{16}',prior_id) else None
+            reusable=(work and (work/'cleaned.json').is_file() and (work/'nar-plan.json').is_file()
+                      and (read(work/'spent.json').get('revision')==rev if work.name.startswith('build-')
+                           else read(work/'cleaned.json').get('revision')==rev))
+            if reusable:
                 args.work=work
-                args.instance_id=read(work/'cleaned.json')['instance_id']
+                args.instance_id=read(work/'cleaned.json').get('instance_id')
                 args.output=nix_prewarm.expected_path(rev)
                 if read(work/'nar-plan.json')['output']!=args.output:
                     raise ValueError('Saved output does not match revision')
             else:
-                nix_prewarm.allowance(root,read(root/'project.json'),time.time())
                 args.output=nix_prewarm.expected_path(rev)
-                builder.provision(args,Path(__file__).parent,None)
-                work=args.work
+                heavy=nix_prewarm.heavy_derivations(rev)
+                if heavy:
+                    nix_prewarm.allowance(root,read(root/'project.json'),time.time(),minutes=minutes)
+                    builder.provision(args,Path(__file__).parent,None)
+                    work=args.work
+                    append_event(work,'I','EVAL',f'检测到 {len(heavy)} 个未缓存重型派生，已在 GCE 完成编译',
+                                 '\n'.join(Path(d).name for d in heavy[:30]))
+                else:
+                    work=args.work=nix_prewarm.build_local(root,rev,args.output)
+                    args.instance_id=None
             if not (work/'cleaned.json').exists(): raise RuntimeError('Missing cleanup receipt')
-            job.update(cloud_job=work.name,status='publishing',output=args.output)
+            key=assign_job(work.name)
+            job.update(status='publishing',output=args.output)
             save(record,job)
-            result=nar_drive.publish(root,work,
+            source=(dict(kind='local-prewarm',revision=rev,target=args.target,profile='local')
+                    if key=='local_job' else
                     dict(kind='gce-job',revision=rev,target=args.target,profile=args.profile,
                          instance_id=args.instance_id))
+            result=nar_drive.publish(root,work,source)
             if set(result['outputs'])!={args.output} or result['caches'][0]['mode']!='metadata':
                 raise ValueError('Missing cache verification')
             save(work/'finished.json',dict(end=time.time(),cleaned=True))
             job.update(status='ready',end=time.time())
             save(record,job)
     except BaseException as exc:
-        if hasattr(args,'work'): job['cloud_job']=args.work.name
+        if hasattr(args,'work'):
+            assign_job(args.work.name)
+            append_event(args.work,'E','ERROR',f'预构建异常: {exc}',str(exc))
         save(record,dict(job,status='failed',error=str(exc)[:500],end=time.time()))
         raise
 
@@ -121,7 +144,7 @@ def status():
     pending=read(STATE/'pending.json')
     if pending:
         job=read(STATE/'runs'/(pending['rev']+'.json'))
-        if job and not job.get('cloud_job') and job.get('status')=='ready': job={}
+        if job and not (job.get('cloud_job') or job.get('local_job')) and job.get('status')=='ready': job={}
         print(json.dumps(job or dict(pending,status='candidate' if pending.get('run_id') else 'waiting-ci'),indent=2))
     else: print('No local commit queued')
     print(json.dumps(read(STATE/'cef.json'),indent=2))
@@ -130,16 +153,18 @@ def main(argv):
     parser=argparse.ArgumentParser(prog='gce-build prewarm')
     parser.add_argument('action',choices=['sync','build','status','scan','daily'])
     parser.add_argument('revision',nargs='?')
+    parser.add_argument('--minutes',type=int)
     opts=parser.parse_args(argv)
     action=opts.action
     if bool(opts.revision)!=(action=='build'): parser.error('Only build requires a revision')
+    if opts.minutes is not None and action!='build': parser.error('--minutes requires build')
     os.umask(0o077)
     STATE.mkdir(mode=0o700,parents=True,exist_ok=True)
     if action=='sync': return print(json.dumps(sync()))
     if action=='status': return status()
     with (STATE/('nix.lock' if action=='build' else 'cef.lock')).open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if action=='build': return run(opts.revision)
+        if action=='build': return run(opts.revision,minutes=opts.minutes)
         from cef_watch import scan
         return scan(action=='daily')
 

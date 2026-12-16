@@ -92,13 +92,14 @@ def main(integration=None,scheduled=None):
     p.add_argument("--restore-gib", type=int)
     p.add_argument('--web-id',help=argparse.SUPPRESS)
     p.add_argument('--budget-digest',help=argparse.SUPPRESS)
+    p.add_argument('--minutes',type=int,help=argparse.SUPPRESS)
     p.add_argument('--gce',action='store_true',help='auto: permit a budgeted small E2 builder on cache miss')
     p.add_argument('--plan',action='store_true',help='auto: show the route without starting a build')
     args = p.parse_args()
     if args.job in ('cache-publish','cache-info'):
         require(args.target and nix_publish.STORE.fullmatch(args.target), 'Specify one absolute store output')
         require(not (args.gce or args.plan or args.create or args.profile or args.web_id or args.budget_digest
-                     or args.restore_gib is not None), 'Only a store output is accepted')
+                     or args.minutes is not None or args.restore_gib is not None), 'Only a store output is accepted')
         if args.job=='cache-info':
             entry=ROOT/'nix-outputs'/(Path(args.target).name+'.json')
             require(entry.is_file(),'No verified publication for this path')
@@ -192,13 +193,15 @@ def provision(args,here,integration):
         require(args.job=='nix' and args.profile=='small' and args.zone==cold.ZONE and not args.web_id
                 and args.target==nix_prewarm.target(revision), 'Invalid rins request')
         require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
-        b=nix_prewarm.allowance(ROOT,config,time.time())
+        b=nix_prewarm.allowance(ROOT,config,time.time(),minutes=getattr(args,'minutes',None))
     elif args.web_id:
         from control import allowance
-        require(args.job=='cef' and args.target=='8078' and args.profile=='cef-e2'
+        from cef_profiles import all_profiles
+        require(args.job=='cef' and args.target in all_profiles(ROOT) and args.profile in cold.E2
                 and re.fullmatch('[a-f0-9]{24}',args.web_id),'Invalid web job')
         require((ROOT/('action-'+args.web_id)).is_file(),'Missing local job')
-        b=allowance(config,time.time())
+        b=allowance(config,time.time(),profile=args.profile,branch=args.target,
+                    minutes=getattr(args,'minutes',None),root=ROOT)
         require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
         b['authorized_pool']=True
     else:
@@ -217,7 +220,7 @@ def provision(args,here,integration):
                 and profile(args.target)==scheduled, 'Mismatched scheduled build')
     elif 'prewarm' in b:
         raise SystemExit('Scheduled budget reserved for the release watcher')
-    elif args.job=='cef' and profile(args.target).get('version'):
+    elif args.job=='cef' and profile(args.target).get('version') and not args.web_id:
         require(b.get('version')==profile(args.target)['version'] and b.get('branch')==args.target,
                 'A version-specific budget is required')
     cold.validate(args,b)
@@ -250,8 +253,9 @@ def provision(args,here,integration):
             path=measurement_path(ROOT,job["meta"])
             if path.is_file():
                 job["measured"]=json.loads(path.read_text())
-            require(minutes <= 180 and args.restore_gib <= 8 and cold.warm_cache(job["meta"],args.target,args.restore_gib,job.get("measured")),
-                    "E2 requires an existing cache, at most 8 GiB restore and 180 min")
+            max_warm_min=360 if args.web_id else 180
+            require(minutes <= max_warm_min and args.restore_gib <= 8 and cold.warm_cache(job["meta"],args.target,args.restore_gib,job.get("measured")),
+                    "E2 requires an existing cache, at most 8 GiB restore and valid runtime limit")
         budget(b, args, time.time())
     if args.gce and not nix_schedule.confirm(args,info,c): return
     name = "build-" + secrets.token_hex(8)
@@ -269,7 +273,7 @@ def provision(args,here,integration):
     meta.write_text("builder:" + key.with_suffix(".pub").read_text())
     if revision:
         try:
-            b=nix_prewarm.reserve(ROOT,config,revision,name,time.time())
+            b=nix_prewarm.reserve(ROOT,config,revision,name,time.time(),minutes=getattr(args,'minutes',None))
         except BaseException:
             key.unlink(missing_ok=True)
             raise
@@ -277,7 +281,7 @@ def provision(args,here,integration):
         args.work=work
     elif args.web_id:
         with (ROOT/('web-'+args.web_id+'.reserved')).open('x') as receipt:
-            receipt.write(name)
+            json.dump(dict(job=name,cap=b['cap'],minutes=minutes,branch=args.target,profile=args.profile,at=int(time.time())),receipt)
         (work/'spent.json').write_text(json.dumps(b))
     else:
         token.rename(work / "spent.json")

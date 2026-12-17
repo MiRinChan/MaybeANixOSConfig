@@ -95,7 +95,7 @@ def run(expected,minutes=None):
         return key
     try:
         if shutil.disk_usage(STATE).free<2*2**30: raise RuntimeError('Insufficient metadata space')
-        with (root/'lock').open('a') as lock:
+        with (root/'nix-build.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             work=root/prior_id if re.fullmatch(r'(?:build|local)-[0-9a-f]{16}',prior_id) else None
             reusable=(work and (work/'cleaned.json').is_file() and (work/'nar-plan.json').is_file()

@@ -121,7 +121,7 @@ def main(integration=None,scheduled=None):
     if args.restore_gib is None:
         args.restore_gib = 0 if args.profile == cold.COLD else 8 if args.profile == cold.WARM else 32
     ROOT.mkdir(parents=True, exist_ok=True)
-    with (ROOT / "lock").open("a") as lock:
+    with (ROOT / ('nix-build.lock' if args.job in ('nix','cache-publish') else 'lock')).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -134,6 +134,25 @@ def main(integration=None,scheduled=None):
             return
         args.scheduled=scheduled
         return provision(args,here,integration)
+
+
+def builder_available(root,instances,kind):
+    # Only a single, identifiable builder of the other kind may coexist.
+    if not instances: return True
+    if len(instances)!=1: return False
+    vm=instances[0]
+    name=vm.get('name','')
+    labels=vm.get('labels',{})
+    if not re.fullmatch('build-[0-9a-f]{16}',name) or labels.get('temporary-builder')!=name:
+        return False
+    other=labels.get('forge-kind')
+    if other is None:
+        # Legacy CEF instances already running during the upgrade.
+        work=root/name
+        identity=work/'instance-id'
+        if (work/'branch').is_file() and identity.is_file() and identity.read_text().strip()==str(vm.get('id')):
+            other='cef'
+    return (kind,other) in (('cef','nix'),('nix','cef'))
 
 
 def provision(args,here,integration):
@@ -188,11 +207,13 @@ def provision(args,here,integration):
     revision=getattr(args,"rins_revision",None)
     scheduled=getattr(args,"scheduled",None)
     token = (ROOT/"prewarm" if scheduled else ROOT) / "budget.json"
+    if args.job in ('cef','nix'):
+        instances=info(*c,'instances','list','--filter=labels.temporary-builder:*')
+        require(builder_available(ROOT,instances,args.job),'Conflicting or unknown builder already running')
     if revision:
         import nix_prewarm
         require(args.job=='nix' and args.profile=='small' and args.zone==cold.ZONE and not args.web_id
                 and args.target==nix_prewarm.target(revision), 'Invalid rins request')
-        require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
         b=nix_prewarm.allowance(ROOT,config,time.time(),minutes=getattr(args,'minutes',None))
     elif args.web_id:
         from control import allowance
@@ -202,7 +223,6 @@ def provision(args,here,integration):
         require((ROOT/('action-'+args.web_id)).is_file(),'Missing local job')
         b=allowance(config,time.time(),profile=args.profile,branch=args.target,
                     minutes=getattr(args,'minutes',None),root=ROOT)
-        require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
         b['authorized_pool']=True
     else:
         require(token.is_file(), "No fresh budget.json. No instance created.")
@@ -241,8 +261,6 @@ def provision(args,here,integration):
                     and isinstance(snapshot,str) and VERSION.fullmatch(snapshot)
                     and b.get('currency')=='JPY' and b['hourly']>=70 and b['transfer']>=60,
                     'Resume requires a pinned, branch-specific E2 budget')
-        if args.profile==cold.COLD or snapshot:
-            require(not info(*c,'instances','list','--filter=labels.temporary-builder:*'),'Builder already running')
         prepared = prepare(args.target, args.project, cold_start=args.profile==cold.COLD,snapshot=snapshot)
         if args.profile==cold.COLD:
             from viewer import grant
@@ -294,7 +312,7 @@ def provision(args,here,integration):
         "--boot-disk-type=" + disk, f"--boot-disk-size={size}GB",
         "--boot-disk-auto-delete", "--no-service-account", "--no-scopes",
         "--metadata=block-project-ssh-keys=TRUE,enable-guest-attributes=TRUE,enable-oslogin=FALSE",
-        "--metadata-from-file=ssh-keys=" + str(meta), "--labels=temporary-builder=" + name,
+        "--metadata-from-file=ssh-keys=" + str(meta), "--labels=temporary-builder=" + name + ",forge-kind=" + args.job,
         f"--max-run-duration={minutes}m", "--instance-termination-action=DELETE",
         "--no-restart-on-failure")
     desc = info(*vm, "describe", name, zone)

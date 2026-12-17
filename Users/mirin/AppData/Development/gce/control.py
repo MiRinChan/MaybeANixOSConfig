@@ -177,9 +177,10 @@ def tick():
                     sys.executable,'-Bu',str(HERE/'builder.py'),'prewarm','build',msg['rev'],*extra],check=True)
             result='prebuilding'
         elif msg['action']=='stop':
-            if msg.get('target')=='nix' or (work/'finished.json').exists():
+            if msg.get('target')=='nix' or ('target' not in msg and (work/'finished.json').exists()):
                 stop_nix(config)
             else:
+                require(not (work/'finished.json').exists())
                 stop(work,config)
             result='stopped'
             trigger_sync()
@@ -205,7 +206,8 @@ def tick():
                     require(any(r.get('branch')==branch and r.get('revision')==pin['cef'] for r in read_releases(ROOT)))
                 allowance(config,now,profile=profile,branch=branch,minutes=mins,root=ROOT)
                 extra=['--web-id',rid,*(['--minutes',str(mins)] if mins else [])]
-            require(not cloud(config,'instances','list','--filter=labels.temporary-builder:*'))
+            from builder import builder_available
+            require(builder_available(ROOT,cloud(config,'instances','list','--filter=labels.temporary-builder:*'),'cef'))
             sp.run(['systemd-run','--user','--collect','--unit=cef-web-'+rid,
                     '--setenv=PATH='+os.environ['PATH'],'--property=UMask=0077',
                     sys.executable,'-Bu',str(HERE/'builder.py'),'cef',branch,'--profile',profile,

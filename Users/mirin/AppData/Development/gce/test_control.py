@@ -71,3 +71,28 @@ class TestControl(unittest.TestCase):
                 self.assertEqual(control.reset_trial_quota(cfg,now),2)
                 self.assertEqual(control.cef_spent_jpy(root),0)
                 self.assertEqual(list(pool.glob('*.reserved')),[])
+
+
+class ParallelBuilders(unittest.TestCase):
+    def test_opposite_only(self):
+        from builder import builder_available
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            name='build-'+'a'*16
+            labels={'temporary-builder':name}
+            vm=dict(name=name,id='42',labels=labels)
+            self.assertFalse(builder_available(root,[vm],'nix'))
+            work=root/name
+            work.mkdir()
+            (work/'branch').write_text('8078')
+            (work/'instance-id').write_text('42')
+            self.assertTrue(builder_available(root,[vm],'nix'))
+            for job in ('cef','nix'):
+                labels['forge-kind']=job
+                self.assertTrue(builder_available(root,[],job))
+                self.assertFalse(builder_available(root,[vm],job))
+                opposite='cef' if job=='nix' else 'nix'
+                self.assertTrue(builder_available(root,[vm],opposite))
+                self.assertFalse(builder_available(root,[vm,vm],opposite))

@@ -158,10 +158,11 @@ def targets(rev):
     return [system,system.split('#')[0]+'#homeConfigurations.mirin.activationPackage']
 
 def expected_paths(rev):
+    # Home Manager reads a realized source during evaluation. Keep local jobs disabled here.
     paths=[]
     for installable,suffix in zip(targets(rev),('-nixos-system-rins-','-home-manager-generation')):
         path=sp.check_output(['nix','eval','--raw','--no-write-lock-file','--no-update-lock-file',
-            '--option','allow-import-from-derivation','false','--builders','','--max-jobs','0',
+            '--option','allow-import-from-derivation','true' if suffix=='-home-manager-generation' else 'false','--builders','','--max-jobs','0',
             installable+'.outPath'],text=True,timeout=900).strip()
         if not nix_publish.STORE.fullmatch(path) or not Path(path).name[32:].startswith(suffix):
             raise ValueError('Unexpected output for '+installable)
@@ -181,7 +182,7 @@ def is_heavy(drv_info):
 
 def heavy_derivations(rev):
     proc=sp.run(['nix','build','--no-link','--dry-run','--json','--log-format','internal-json',
-                 '--no-write-lock-file','--no-update-lock-file','--option','allow-import-from-derivation','false',
+                 '--no-write-lock-file','--no-update-lock-file','--option','allow-import-from-derivation','true','--max-jobs','0',
                  '--builders','',*options(),*targets(rev)],
                 capture_output=True,text=True,env=dict(os.environ,LC_ALL='C'),timeout=900)
     if proc.returncode:
@@ -210,7 +211,7 @@ def build_local(root,rev,output):
     save(work/'nix-progress.json',dict(phase='building',step=0,total=1,percent=20.0,eta_seconds=15,
          updated=started,log=read_events(work)))
     proc=sp.run(['nix','build','-L','--no-link','--print-out-paths','--no-write-lock-file',
-         '--no-update-lock-file','--option','allow-import-from-derivation','false',
+         '--no-update-lock-file','--option','allow-import-from-derivation','true',
          '--builders','',*options(),*targets(rev)],capture_output=True,text=True,timeout=1800)
     if proc.stderr:
         (work/'nix.log').write_text(proc.stderr)

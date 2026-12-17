@@ -231,7 +231,7 @@ def build_local(root,rev,output):
          updated=int(time.time()),log=prioritize(read_events(work)+parsed['log'],400)))
     return work
 
-def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
+def build(ssh,host,key,pin,rev,output,work,reconnect,deadline,vcpu=8):
     def left():
         remaining=deadline-time.monotonic()
         if remaining<=0: raise TimeoutError('GCE time limit reached')
@@ -272,7 +272,7 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
     # The build command runs over SSH, including preferLocalBuild derivations.
     # Public caches are pulled directly; private caches are read-only reverse-forwarded without credentials.
     base=['sudo',str(nix),'--extra-experimental-features','nix-command flakes','--store','local']
-    cmd=shlex.join(base+['build','-L','--fallback','--builders','','--max-jobs','4','--cores','2','--no-update-lock-file',
+    cmd=shlex.join(base+['build','-L','--fallback','--builders','','--max-jobs',str(vcpu//2),'--cores','2','--no-update-lock-file',
                           '--no-write-lock-file','--out-link','/home/builder/rins-result','--print-out-paths',*targets(rev)])
     script='mkdir -p ~/rins; cd ~/rins; if mkdir started 2>/dev/null; then nohup bash -c '+shlex.quote(
         cmd+' >path 2>log; echo $? > exit.tmp; mv exit.tmp exit')+' </dev/null >/dev/null 2>&1 & fi'

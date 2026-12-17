@@ -46,6 +46,18 @@ def quota(data, names, need):
     raise SystemExit(f"Cannot verify quota {names}")
 
 
+def prewarm_machine(global_q, regional):
+    for cores in (8, 4):
+        try:
+            quota(global_q, ['CPUS_ALL_REGIONS'], cores)
+            quota(regional, ['CPUS'], cores)
+        except SystemExit:
+            if cores == 4:
+                raise
+            continue
+        return f'e2-standard-{cores}', cores
+
+
 def budget(b, args, now):
     require(b["project"] == args.project and b["billing"] == args.billing
             and b["zone"] == args.zone and b["profile"] == args.profile
@@ -178,13 +190,15 @@ def provision(args,here,integration):
             "billingAccounts/" + args.billing, "Billing mismatch")
     global_q = info(*c, "project-info", "describe")
     regional = info(*c, "regions", "describe", args.zone.rsplit("-", 1)[0])
+    if args.job == 'nix' and args.profile == 'small' and getattr(args, 'rins_revision', None):
+        machine, cores = prewarm_machine(global_q, regional)
     quota(global_q, ["CPUS_ALL_REGIONS"], cores)
-    if cores == 8:
+    if cores in (4, 8):
         quota(regional, ["CPUS"], cores)
     else:
         # Compute regions.describe omits the vm_family dimension.
         print("Check CPUS_PER_VM_FAMILY (C4) in Cloud Quotas before launch")
-    quota(regional, ["SSD_TOTAL_GB"] if cores == 8 else ["HDB_TOTAL_GB"], size)
+    quota(regional, ["SSD_TOTAL_GB"] if cores in (4, 8) else ["HDB_TOTAL_GB"], size)
     quota(regional, ["IN_USE_ADDRESSES"], 1)
     spec=info(*c, "machine-types", "describe", machine, zone)
     if args.profile in cold.E2:
@@ -399,7 +413,7 @@ def provision(args,here,integration):
             start=dt.datetime.fromisoformat(desc['creationTimestamp']).timestamp()
             deadline=time.monotonic()+start+60*minutes-time.time()-90
             if revision:
-                outputs=nix_prewarm.build(ssh,host,key,pin,revision,args.output,work,lambda:connect(True),deadline)
+                outputs=nix_prewarm.build(ssh,host,key,pin,revision,args.output,work,lambda:connect(True),deadline,vcpu=cores)
             else:
                 outputs=nix_remote.execute(ssh,build,lambda:connect(True),deadline)
             require(outputs, "No outputs")

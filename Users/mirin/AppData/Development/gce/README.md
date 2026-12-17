@@ -232,7 +232,7 @@ bash test.sh
 
 将配置和flake.lock提交并推送到MiRinChan/MaybeANixOSConfig的master。GitHub Actions工作流forge-ready.yml仅记录完整提交号，无需检出、凭据或私网访问。控制机的forge-candidates.timer每5分钟查询一次成功记录。仅本地提交或推送到其他分支都不会触发。控制机离线时，恢复后会检查最新提交。
 
-在私有仪表盘选择“构建操作”，核对master提交号，再点击预构建。控制机只求值并核对rins的系统输出路径。GCE使用e2-standard-8编译该提交的nixosConfigurations.rins.config.system.build.toplevel。失败不会回退到本机编译。每月最多4次，每次预留750日元，最长3小时。失败也占一次。此预算独立于CEF，属于估算，不能限制Google最终账单。也可以在终端操作。
+在私有仪表盘选择“构建操作”，核对master提交号，再点击预构建。控制机求值并核对两个输出。GCE 使用同一条 `nix build` 并行调度 `nixosConfigurations.rins.config.system.build.toplevel` 和 `homeConfigurations.mirin.activationPackage`，合并运行时闭包并去重，两个输出均通过缓存验证后才标记完成。失败不会回退到本机编译。每月最多4次，每次预留750日元，最长3小时。失败也占一次。此预算独立于CEF，属于估算，不能限制Google最终账单。也可以在终端操作。
 
 ```sh
 ~/.forge/gce-build prewarm sync

@@ -153,13 +153,24 @@ def target(rev):
     if not re.fullmatch('[0-9a-f]{40}',rev): raise ValueError('Unpinned request')
     return f'git+{URL}?ref=master&rev={rev}#{TARGET}'
 
-def expected_path(rev):
-    path=sp.check_output(['nix','eval','--raw','--no-write-lock-file','--no-update-lock-file',
-        '--option','allow-import-from-derivation','false','--builders','','--max-jobs','0',
-        target(rev)+'.outPath'],text=True,timeout=900).strip()
-    if not nix_publish.STORE.fullmatch(path) or '-nixos-system-rins-' not in path:
-        raise ValueError('Unexpected NixOS output')
-    return path
+def targets(rev):
+    system=target(rev)
+    return [system,system.split('#')[0]+'#homeConfigurations.mirin.activationPackage']
+
+def expected_paths(rev):
+    paths=[]
+    for installable,suffix in zip(targets(rev),('-nixos-system-rins-','-home-manager-generation')):
+        path=sp.check_output(['nix','eval','--raw','--no-write-lock-file','--no-update-lock-file',
+            '--option','allow-import-from-derivation','false','--builders','','--max-jobs','0',
+            installable+'.outPath'],text=True,timeout=900).strip()
+        if not nix_publish.STORE.fullmatch(path) or not Path(path).name[32:].startswith(suffix):
+            raise ValueError('Unexpected output for '+installable)
+        paths.append(path)
+    return paths
+
+def verify_outputs(stdout,expected):
+    if sorted(stdout.splitlines())!=sorted(expected):
+        raise ValueError('Built outputs differ from evaluated NixOS and Home Manager paths')
 
 def is_heavy(drv_info):
     attrs={**drv_info.get('env',{}),**drv_info.get('structuredAttrs',{})}
@@ -171,7 +182,7 @@ def is_heavy(drv_info):
 def heavy_derivations(rev):
     proc=sp.run(['nix','build','--no-link','--dry-run','--json','--log-format','internal-json',
                  '--no-write-lock-file','--no-update-lock-file','--option','allow-import-from-derivation','false',
-                 '--builders','',*options(),target(rev)],
+                 '--builders','',*options(),*targets(rev)],
                 capture_output=True,text=True,env=dict(os.environ,LC_ALL='C'),timeout=900)
     if proc.returncode:
         raise RuntimeError('Nix dry-run failed: '+proc.stderr[-1000:])
@@ -200,18 +211,15 @@ def build_local(root,rev,output):
          updated=started,log=read_events(work)))
     proc=sp.run(['nix','build','-L','--no-link','--print-out-paths','--no-write-lock-file',
          '--no-update-lock-file','--option','allow-import-from-derivation','false',
-         '--builders','',*options(),target(rev)],capture_output=True,text=True,timeout=1800)
+         '--builders','',*options(),*targets(rev)],capture_output=True,text=True,timeout=1800)
     if proc.stderr:
         (work/'nix.log').write_text(proc.stderr)
     if proc.returncode:
         append_event(work,'E','ERROR','本机 Nix 装配失败',proc.stderr[-1500:])
         raise RuntimeError('Local Nix build failed: '+proc.stderr[-500:])
-    lines=[x.strip() for x in proc.stdout.splitlines() if x.strip()]
-    built=lines[-1] if lines else ''
-    if built!=output:
-        raise ValueError('Local output path differs from evaluated path')
+    verify_outputs(proc.stdout,output)
     parsed=parse_nix_log(proc.stderr or '',started=started,now=int(time.time()))
-    append_event(work,'I','EXPORT','正在过滤公网与已有缓存，仅导出新增路径',output)
+    append_event(work,'I','EXPORT','正在过滤公网与已有缓存，仅导出新增路径','\n'.join(output))
     save(work/'nix-progress.json',dict(phase='publishing',step=1,total=1,percent=92.0,eta_seconds=15,
          updated=int(time.time()),log=prioritize(read_events(work)+parsed['log'],400)))
     total,stats=nar_drive.prepare_local(work,output)
@@ -264,7 +272,7 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
     # Public caches are pulled directly; private caches are read-only reverse-forwarded without credentials.
     base=['sudo',str(nix),'--extra-experimental-features','nix-command flakes','--store','local']
     cmd=shlex.join(base+['build','-L','--fallback','--builders','','--max-jobs','4','--cores','2','--no-update-lock-file',
-                          '--no-write-lock-file','--out-link','/home/builder/rins-result','--print-out-paths',target(rev)])
+                          '--no-write-lock-file','--out-link','/home/builder/rins-result','--print-out-paths',*targets(rev)])
     script='mkdir -p ~/rins; cd ~/rins; if mkdir started 2>/dev/null; then nohup bash -c '+shlex.quote(
         cmd+' >path 2>log; echo $? > exit.tmp; mv exit.tmp exit')+' </dev/null >/dev/null 2>&1 & fi'
     try:
@@ -293,12 +301,11 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
                 if status!='0':
                     sp.run([*ssh,'tail -c 5000 ~/rins/log'],timeout=min(30,left()))
                     append_event(work,'E','ERROR',f'云端 Nix 编译退出码 {status}',body[-1500:])
-                    raise ValueError('NixOS build failed on GCE')
-                if sp.check_output([*ssh,'cat ~/rins/path'],text=True,timeout=left()).strip()!=output:
-                    raise ValueError('Cloud and local output paths differ')
-                closure=json.loads(sp.check_output([*ssh,shlex.join(base+['path-info','-r','--json','--json-format','1',output])],timeout=left()))
+                    raise ValueError('NixOS/Home Manager build failed on GCE')
+                verify_outputs(sp.check_output([*ssh,'cat ~/rins/path'],text=True,timeout=left()),output)
+                closure=json.loads(sp.check_output([*ssh,shlex.join(base+['path-info','-r','--json','--json-format','1',*output])],timeout=left()))
                 prev_log=read(work/'nix-progress.json').get('log',[])
-                append_event(work,'I','EXPORT',f'编译完成，正在过滤 {len(closure)} 条闭包路径并导出新增 NAR',output)
+                append_event(work,'I','EXPORT',f'编译完成，正在过滤 {len(closure)} 条闭包路径并导出新增 NAR','\n'.join(output))
                 save(work/'nix-progress.json',dict(phase='publishing',step=len(closure),total=len(closure),
                      percent=96.0,eta_seconds=60,updated=int(time.time()),
                      log=prioritize(prev_log+[['','S','UPLOAD','正在过滤公网与已有缓存并上传新增路径到 Google Drive','']],400)))
@@ -309,7 +316,7 @@ def build(ssh,host,key,pin,rev,output,work,reconnect,deadline):
                 save(work/'nix-progress.json',dict(phase='done',step=len(closure),total=len(closure),
                      percent=100.0,eta_seconds=0,updated=int(time.time()),
                      log=prioritize(prev_log+[['','F','UPLOAD',f'已验证并上传 {stats.get("new",0)} 条新增 NAR（跳过 {stats.get("skipped",0)} 条）','']],400)))
-                return [output]
+                return output
             except (sp.CalledProcessError,sp.TimeoutExpired):
                 if attempt==3 or nix_remote.connected(ssh): raise
                 left()

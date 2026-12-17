@@ -80,16 +80,17 @@ def verify_public(closure,paths,parent=None):
                 '--sigs-needed','1','--option','trusted-public-keys',' '.join(PUBLIC_KEYS),'--stdin'],
                input='\n'.join(paths)+'\n',text=True,check=True,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
 
-def select_skipped(closure,output,existing_narinfos,parent=None):
-    on_drive={p for p in closure if p!=output and Path(p).name[:32]+'.narinfo' in existing_narinfos}
-    pub=[p for p in closure if p!=output and p not in on_drive
+def select_skipped(closure,outputs,existing_narinfos,parent=None):
+    on_drive={p for p in closure if p not in outputs and Path(p).name[:32]+'.narinfo' in existing_narinfos}
+    pub=[p for p in closure if p not in outputs and p not in on_drive
          and any(s.startswith(PUBLIC_PREFIXES) for s in closure[p].get('signatures',()))]
     verify_public(closure,pub,parent)
     return on_drive|set(pub)
 
 def validate(infos,closure,output,skipped=()):
     skipped=set(skipped)
-    check(output not in skipped,'Root output cannot be skipped')
+    roots=[output] if isinstance(output,str) else output
+    check(not skipped.intersection(roots),'Root output cannot be skipped')
     paths={}
     blobs={}
     for name,text in infos.items():
@@ -115,7 +116,7 @@ def validate(infos,closure,output,skipped=()):
         blobs[blob]=(filehash,int(fields['FileSize']))
         paths[p]=name
     seen=set()
-    pending=[output]
+    pending=list(roots)
     while pending:
         p=pending.pop()
         if p in seen: continue
@@ -157,7 +158,7 @@ def prepare(guest,work,output,closure,nix_bin=None,local=False):
         skipped=select_skipped(closure,output,drive.index(''),work)
         stubs={Path(p).name[:32]+'.narinfo':stub_narinfo(p,closure[p]) for p in skipped}
         flags=['--local'] if local else []
-        infos=json.loads(sp.check_output(guest+['export',nix_bin,output,*flags],
+        infos=json.loads(sp.check_output(guest+['export',nix_bin,*output,*flags],
                          input=json.dumps(stubs),text=True,timeout=900))
     else:
         skipped=set()
@@ -165,13 +166,13 @@ def prepare(guest,work,output,closure,nix_bin=None,local=False):
     paths,blobs=validate(infos,closure,output,skipped)
     stats=upload(guest,drive,blobs)
     stats['skipped']=len(skipped)
-    atomic(work/'nar-plan.json',dict(infos=infos,closure=closure,output=output,
+    atomic(work/'nar-plan.json',dict(infos=infos,closure=closure,output=output[0],outputs=output,
                                      skipped=sorted(skipped),stats=stats))
     return stats
 
 def prepare_local(work,output):
     nix_bin=str(Path(shutil.which('nix')).resolve())
-    closure=json.loads(sp.check_output(['nix','path-info','-r','--json','--json-format','1',output],text=True))
+    closure=json.loads(sp.check_output(['nix','path-info','-r','--json','--json-format','1',*output],text=True))
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         cache=Path(tmp)/'cache'
         guest=[sys.executable,'-B',str(Path(__file__).with_name('nar_guest.py')),str(cache)]
@@ -180,15 +181,15 @@ def prepare_local(work,output):
 def publish(root,work,source):
     drive=BinaryDrive()
     plan=json.loads((work/'nar-plan.json').read_text())
-    infos,closure,output=plan['infos'],plan['closure'],plan['output']
+    infos,closure,output=plan['infos'],plan['closure'],plan.get('outputs',[plan['output']])
     skipped=set(plan.get('skipped',()))
     paths,blobs=validate(infos,closure,output,skipped)
     index=drive.index('nar')
     check(all(match(index,k,*v) for k,v in blobs.items()),'Incomplete NAR upload')
     before=drive.index('')
     verify_public(closure,[p for p in skipped if Path(p).name[:32]+'.narinfo' not in before],work)
-    top=paths[output]
-    to_publish={p:name for p,name in paths.items() if name not in before or name==top}
+    tops=[paths[p] for p in output]
+    to_publish={p:name for p,name in paths.items() if name not in before or name in tops}
     cache=work/'metadata'
     if cache.exists(): shutil.rmtree(cache)
     cache.mkdir()
@@ -207,35 +208,38 @@ def publish(root,work,source):
         return match(idx,name,digest(path),path.stat().st_size)
     def parse_narinfo(text):
         return dict(line.split(': ',1) for line in text.splitlines() if ': ' in line and not line.startswith('Sig: '))
-    if top in before and (before[top]['sha']!=digest(cache/top) or before[top]['size']!=(cache/top).stat().st_size):
-        raw=command('rclone','cat',drive.base+'/'+top)+'\n'
-        existing=parse_narinfo(raw)
-        local=parse_narinfo((cache/top).read_text())
-        for key_field in ('StorePath','NarHash','NarSize','References'):
-            check(existing.get(key_field,'')==local.get(key_field,''),'Drive object conflict: '+top)
-        blob=existing.get('URL','').removeprefix('nar/')
-        check(existing.get('URL','').startswith('nar/') and match(index,blob,decode(existing['FileHash']).hex(),int(existing['FileSize'])),'Drive object conflict: '+top)
-        check(any(line.startswith('Sig: '+PUB.split(':')[0]+':') for line in raw.splitlines()),'Drive object conflict: '+top)
-        (cache/top).write_text(raw)
-        sp.run(['nix','store','verify','--store',cache.as_uri(),'--no-contents','--sigs-needed','1',
-                '--option','trusted-public-keys',PUB,local['StorePath']],check=True)
-    deps=[name for name in to_publish.values() if name!=top]
+    for top in tops:
+        if top in before and (before[top]['sha']!=digest(cache/top) or before[top]['size']!=(cache/top).stat().st_size):
+            raw=command('rclone','cat',drive.base+'/'+top)+'\n'
+            existing=parse_narinfo(raw)
+            local=parse_narinfo((cache/top).read_text())
+            for key_field in ('StorePath','NarHash','NarSize','References'):
+                check(existing.get(key_field,'')==local.get(key_field,''),'Drive object conflict: '+top)
+            blob=existing.get('URL','').removeprefix('nar/')
+            check(existing.get('URL','').startswith('nar/') and match(index,blob,decode(existing['FileHash']).hex(),int(existing['FileSize'])),'Drive object conflict: '+top)
+            check(any(line.startswith('Sig: '+PUB.split(':')[0]+':') for line in raw.splitlines()),'Drive object conflict: '+top)
+            (cache/top).write_text(raw)
+            sp.run(['nix','store','verify','--store',cache.as_uri(),'--no-contents','--sigs-needed','1',
+                    '--option','trusted-public-keys',PUB,local['StorePath']],check=True)
+    deps=[name for name in to_publish.values() if name not in tops]
     if deps:
         sp.run(['rclone','copy',str(cache),drive.base,'--immutable','--checksum','--transfers','8',
-                '--filter','- /'+top,'--filter','+ /*.narinfo','--filter','- **'],check=True)
+                *(arg for top in tops for arg in ('--filter','- /'+top)),'--filter','+ /*.narinfo','--filter','- **'],check=True)
         middle=drive.index('')
         check(all(confirmed(middle,k) for k in deps),'Incomplete dependency metadata')
     else:
         middle=before
-    if not confirmed(middle,top):
-        sp.run(['rclone','copyto',str(cache/top),drive.base+'/'+top,'--immutable','--checksum'],check=True)
-    check(confirmed(drive.index(''),top),'Missing root metadata')
-    check(command('rclone','cat',drive.base+'/'+top)==(cache/top).read_text().strip(),'Metadata readback mismatch')
-    record=dict(schema=2,job=work.name,source=source,outputs={output:closure[output]['narHash']},
+    for top in tops:
+        if not confirmed(middle,top):
+            sp.run(['rclone','copyto',str(cache/top),drive.base+'/'+top,'--immutable','--checksum'],check=True)
+        check(confirmed(drive.index(''),top),'Missing root metadata')
+        check(command('rclone','cat',drive.base+'/'+top)==(cache/top).read_text().strip(),'Metadata readback mismatch')
+    record=dict(schema=2,job=work.name,source=source,outputs={p:closure[p]['narHash'] for p in output},
                 caches=[dict(endpoint=URL,key=PUB.split(':')[0],mode='metadata')],verified=int(time.time()),
                 transfer=plan['stats'],paths=len(closure),published=len(to_publish),skipped=len(skipped))
     atomic(work/'verified-cache.json',record)
     directory=root/'nix-outputs'
     directory.mkdir(exist_ok=True)
-    atomic(directory/(Path(output).name+'.json'),record)
+    for path in output:
+        atomic(directory/(Path(path).name+'.json'),record)
     return record

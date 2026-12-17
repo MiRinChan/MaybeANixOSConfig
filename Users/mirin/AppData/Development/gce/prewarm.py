@@ -81,7 +81,7 @@ def run(expected,minutes=None):
     root=STATE.parent
     previous=read(record)
     prior_id=previous.get('cloud_job') or previous.get('local_job') or ''
-    if previous.get('status')=='ready' and prior_id:
+    if previous.get('status')=='ready' and prior_id and len(previous.get('outputs',[]))==2:
         return
     job.update(start=time.time(),status='building')
     if minutes is not None: job['minutes']=int(minutes)
@@ -101,14 +101,14 @@ def run(expected,minutes=None):
             reusable=(work and (work/'cleaned.json').is_file() and (work/'nar-plan.json').is_file()
                       and (read(work/'spent.json').get('revision')==rev if work.name.startswith('build-')
                            else read(work/'cleaned.json').get('revision')==rev))
-            if reusable:
+            if reusable and 'outputs' in read(work/'nar-plan.json'):
                 args.work=work
                 args.instance_id=read(work/'cleaned.json').get('instance_id')
-                args.output=nix_prewarm.expected_path(rev)
-                if read(work/'nar-plan.json')['output']!=args.output:
+                args.output=nix_prewarm.expected_paths(rev)
+                if read(work/'nar-plan.json')['outputs']!=args.output:
                     raise ValueError('Saved output does not match revision')
             else:
-                args.output=nix_prewarm.expected_path(rev)
+                args.output=nix_prewarm.expected_paths(rev)
                 heavy=nix_prewarm.heavy_derivations(rev)
                 if heavy:
                     nix_prewarm.allowance(root,read(root/'project.json'),time.time(),minutes=minutes)
@@ -121,14 +121,15 @@ def run(expected,minutes=None):
                     args.instance_id=None
             if not (work/'cleaned.json').exists(): raise RuntimeError('Missing cleanup receipt')
             key=assign_job(work.name)
-            job.update(status='publishing',output=args.output)
+            job.update(status='publishing',output=args.output[0],outputs=args.output)
             save(record,job)
             source=(dict(kind='local-prewarm',revision=rev,target=args.target,profile='local')
                     if key=='local_job' else
                     dict(kind='gce-job',revision=rev,target=args.target,profile=args.profile,
                          instance_id=args.instance_id))
+            source['targets']=nix_prewarm.targets(rev)
             result=nar_drive.publish(root,work,source)
-            if set(result['outputs'])!={args.output} or result['caches'][0]['mode']!='metadata':
+            if set(result['outputs'])!=set(args.output) or result['caches'][0]['mode']!='metadata':
                 raise ValueError('Missing cache verification')
             save(work/'finished.json',dict(end=time.time(),cleaned=True))
             job.update(status='ready',end=time.time())

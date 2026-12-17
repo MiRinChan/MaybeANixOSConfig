@@ -10,7 +10,7 @@ import sys
 
 from drive import Window,check,send,digest
 
-def export_subset(cache,nix_bin,output,stubs,use_sudo):
+def export_subset(cache,nix_bin,outputs,stubs,use_sudo):
     if cache.exists(): shutil.rmtree(cache)
     cache.mkdir(parents=True)
     (cache/'nix-cache-info').write_text('StoreDir: /nix/store\n')
@@ -23,7 +23,7 @@ def export_subset(cache,nix_bin,output,stubs,use_sudo):
     prefix=['sudo'] if use_sudo else []
     cmd=[*prefix,nix_bin,'--extra-experimental-features','nix-command flakes']
     if use_sudo: cmd+=['--store','local']
-    sp.run([*cmd,'copy','--to',cache.as_uri()+'?compression=zstd',output],
+    sp.run([*cmd,'copy','--to',cache.as_uri()+'?compression=zstd',*outputs],
            check=True,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
     if use_sudo:
         sp.run(['sudo','chown','-R',f'{os.geteuid()}:{os.getegid()}',str(cache)],check=True)
@@ -37,8 +37,9 @@ def main(cache,mode,extra):
         print(json.dumps({p.name:p.read_text() for p in cache.glob('*.narinfo')}))
         return
     if mode=='export':
-        nix_bin,output,*flags=extra
-        export_subset(cache,nix_bin,output,json.load(sys.stdin),use_sudo='--local' not in flags)
+        nix_bin,*flags=extra
+        outputs=[arg for arg in flags if arg!='--local']
+        export_subset(cache,nix_bin,outputs,json.load(sys.stdin),use_sudo='--local' not in flags)
         return
     window=Window(8)
     state=cache.parent/'nar-sessions'

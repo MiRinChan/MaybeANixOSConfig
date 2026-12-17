@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import prewarm as n
+hm='/nix/store/'+'c'*32+'-home-manager-generation'
 import cef_watch as c
 
 class Prewarm(unittest.TestCase):
@@ -68,13 +69,15 @@ class Prewarm(unittest.TestCase):
         import subprocess
         path='/nix/store/'+'a'*32+'-nixos-system-rins-test'
         with patch.object(g.sp,'run') as call,patch.object(g.sp,'check_output',
-                 side_effect=[b'archive','0',path,'{}']),patch.object(g.nar_drive,'prepare',return_value={'new':1}):
+                 side_effect=[b'archive','EXIT=0\n---LOG---\n',hm+'\n'+path,'{}']),patch.object(g.nar_drive,'prepare',return_value={'new':1}):
             self.assertEqual(g.build(['ssh','guest'],'builder@127.0.0.1:1234','key','pin',self.rev,
-                         path,self.root,None,g.time.monotonic()+60),[path])
+                         [path,hm],self.root,None,g.time.monotonic()+60),[path,hm])
             cmds=[item.args[0] for item in call.call_args_list]
             self.assertTrue(all(cmd[0]=='ssh' or cmd[:2]==['nix','copy'] for cmd in cmds))
             self.assertIn('rev='+self.rev,cmds[-1][-1])
             self.assertIn(' build ',cmds[-1][-1])
+            self.assertIn('#homeConfigurations.mirin.activationPackage',cmds[-1][-1])
+            with self.assertRaises(ValueError): g.verify_outputs(path,[path,hm])
             subprocess.run(['bash','-n','-c',cmds[-1][-1]],check=True)
 
     def test_stable_selection_and_duplicate(self):
@@ -132,10 +135,10 @@ class NarIntegrity(unittest.TestCase):
             output='/nix/store/'+'a'*32+'-nixos-system-rins-test'
             n.save(work/'spent.json',dict(revision=rev))
             n.save(work/'cleaned.json',dict(instance_id='1'))
-            n.save(work/'nar-plan.json',dict(output=output))
+            n.save(work/'nar-plan.json',dict(output=output,outputs=[output,hm]))
             record=state/'runs'/(rev+'.json')
             n.save(record,dict(status='failed',cloud_job=work.name))
-            with patch.object(n,'STATE',state),patch.object(n,'head',return_value=rev),patch.object(n,'check_signal',return_value=1),patch.object(nix_prewarm,'expected_path',return_value=output),patch.object(builder,'provision') as create,patch.object(nar_drive,'publish',return_value=dict(outputs={output:1},caches=[dict(mode='metadata')])):
+            with patch.object(n,'STATE',state),patch.object(n,'head',return_value=rev),patch.object(n,'check_signal',return_value=1),patch.object(nix_prewarm,'expected_paths',return_value=[output,hm]),patch.object(builder,'provision') as create,patch.object(nar_drive,'publish',return_value=dict(outputs={output:1,hm:1},caches=[dict(mode='metadata')])):
                 n.run(rev)
                 create.assert_not_called()
                 self.assertEqual(n.read(record)['status'],'ready')
@@ -185,12 +188,12 @@ class NarIntegrity(unittest.TestCase):
             n.save(work/'cleaned.json',dict(mode='local',revision=rev))
             with patch.object(n,'STATE',state),patch.object(n,'head',return_value=rev), \
                  patch.object(n,'check_signal',return_value=9), \
-                 patch.object(nix_prewarm,'expected_path',return_value=top), \
+                 patch.object(nix_prewarm,'expected_paths',return_value=[top,hm]), \
                  patch.object(nix_prewarm,'heavy_derivations',return_value=[]), \
                  patch.object(nix_prewarm,'allowance') as allow, \
                  patch.object(builder,'provision') as prov, \
                  patch.object(nix_prewarm,'build_local',return_value=work), \
-                 patch.object(nar_drive,'publish',return_value=dict(outputs={top:1},caches=[dict(mode='metadata')])):
+                 patch.object(nar_drive,'publish',return_value=dict(outputs={top:1,hm:1},caches=[dict(mode='metadata')])):
                 n.run(rev)
                 allow.assert_not_called()
                 prov.assert_not_called()

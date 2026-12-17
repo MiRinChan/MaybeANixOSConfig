@@ -245,31 +245,41 @@ def extract_cef_log(folder, limit=2400):
 
 def extract_nix_log(root, rev, job, work=None, live_raw='', limit=2400):
     root = Path(root)
-    rows = []
+    timed = []
+    def push(ts, state, op, target, detail=''):
+        t_val = float(ts) if ts else 0.0
+        timed.append((t_val, len(timed), [clock_str(t_val) if t_val else '', state, op, target, detail]))
     if job.get('queued'):
-        rows.append([clock_str(job['queued']), 'F', 'EVAL',
-                     f"GitHub Actions 候选登记 #{job.get('run_id') or '等待中'}",
-                     f'提交 {rev}'])
+        push(job['queued'], 'F', 'EVAL',
+             f"GitHub Actions 候选登记 #{job.get('run_id') or '等待中'}", f'提交 {rev}')
     if job.get('start'):
-        mode_desc = 'rins (local)' if job.get('local_job') else f"e2-standard-8 ({job.get('cloud_job', '分配中')})"
-        rows.append([clock_str(job['start']), 'I', 'ENV', f'启动 NixOS rins 预构建：{mode_desc}', f'目标提交 {rev}'])
+        mode_desc = 'rins' if job.get('local_job') else f"e2-standard-8 ({job.get('cloud_job', '分配中')})"
+        push(job['start'], 'I', 'ENV', f'启动 NixOS rins 预构建：{mode_desc}', f'目标提交 {rev}')
+    base_ts = float(job.get('start') or job.get('queued') or 0.0)
     if work and Path(work).is_dir():
         work = Path(work)
-        rows.extend(read_events(work))
+        for ev in read_events(work):
+            timed.append((base_ts + 0.1, len(timed), ev))
         raw_text = live_raw
         if not raw_text and (work / 'nix.log').is_file():
             raw_text = (work / 'nix.log').read_text(encoding='utf-8', errors='replace')
         if raw_text:
-            rows.extend(parse_nix_lines(raw_text))
+            log_ts = (work / 'nix.log').stat().st_mtime if (work / 'nix.log').is_file() else base_ts + 1.0
+            for ev in parse_nix_lines(raw_text):
+                timed.append((log_ts, len(timed), ev))
         trans_file = work / 'transfer.json'
         if trans_file.is_file():
             tr = json.loads(trans_file.read_text())
             mib = tr.get('bytes', 0) / 2**20
-            ts = clock_str(trans_file.stat().st_mtime)
-            rows.append([ts, 'F', 'UPLOAD',
-                         f"NAR 增量传输完成：新增 {tr.get('new', 0)} 个 ({mib:.1f} MiB)，复用 {tr.get('reused', 0)} 个"
-                         + (f"，跳过公网/已有 {tr['skipped']} 个" if 'skipped' in tr else ''),
-                         json.dumps(tr, ensure_ascii=False)])
+            push(trans_file.stat().st_mtime, 'F', 'UPLOAD',
+                 f"NAR 增量传输完成：新增 {tr.get('new', 0)} 个 ({mib:.1f} MiB)，复用 {tr.get('reused', 0)} 个"
+                 + (f"，跳过公网/已有 {tr['skipped']} 个" if 'skipped' in tr else ''),
+                 json.dumps(tr, ensure_ascii=False))
+        cleaned = work / 'cleaned.json'
+        if cleaned.is_file():
+            cl = json.loads(cleaned.read_text())
+            label = '本机装配环境清理完毕' if cl.get('mode') == 'local' else f"已销毁 e2-standard-8 实例 {cl.get('instance_id', '')} 及启动盘"
+            push(cl.get('end') or cleaned.stat().st_mtime, 'F', 'CLEAN', label.strip(), json.dumps(cl, ensure_ascii=False))
         meta_dir = work / 'metadata'
         if meta_dir.is_dir():
             narinfos = sorted(meta_dir.glob('*.narinfo'))
@@ -279,28 +289,24 @@ def extract_nix_log(root, rev, job, work=None, live_raw='', limit=2400):
                     sp_path = fields.get('StorePath', nf.name)
                     short = Path(sp_path).name[33:] or Path(sp_path).name
                     nsize = int(fields.get('NarSize', '0') or 0) / 1024
-                    rows.append([clock_str(nf.stat().st_mtime), 'F', 'SIGN',
-                                 short[:200], f'已签名元数据: {sp_path} (解压 {nsize:,.1f} KiB)'])
+                    push(nf.stat().st_mtime, 'F', 'SIGN',
+                         short[:200], f'已签名元数据: {sp_path} (解压 {nsize:,.1f} KiB)')
             else:
-                rows.append([clock_str(meta_dir.stat().st_mtime), 'F', 'SIGN',
-                             f'本机密钥已签发 {len(narinfos):,} 条 .narinfo 元数据',
-                             f'目录 {meta_dir}'])
-        cleaned = work / 'cleaned.json'
-        if cleaned.is_file():
-            cl = json.loads(cleaned.read_text())
-            label = '本机装配环境清理完毕' if cl.get('mode') == 'local' else f"已销毁 GCE 实例 {cl.get('instance_id', '')} 及启动盘"
-            rows.append([clock_str(cl.get('end')), 'F', 'CLEAN', label.strip(), json.dumps(cl, ensure_ascii=False)])
+                push(meta_dir.stat().st_mtime, 'F', 'SIGN',
+                     f'本机密钥已签发 {len(narinfos):,} 条 .narinfo 元数据', f'目录 {meta_dir}')
         ver = work / 'verified-cache.json'
         if ver.is_file():
             vd = json.loads(ver.read_text())
             out_path = next(iter(vd.get('outputs', {})), '')
-            rows.append([clock_str(vd.get('verified')), 'F', 'VERIFY',
-                         f"Drive 二进制缓存签名回读验证通过 ({vd.get('paths', 0):,} 条闭包路径)",
-                         f"系统输出: {out_path}\n摘要: {vd.get('outputs', {}).get(out_path, '')}"])
+            push(vd.get('verified') or ver.stat().st_mtime, 'F', 'VERIFY',
+                 f"Drive 二进制缓存签名回读验证通过 ({vd.get('paths', 0):,} 条闭包路径)",
+                 f"系统输出: {out_path}\n摘要: {vd.get('outputs', {}).get(out_path, '')}")
     if job.get('status') == 'failed' and job.get('error'):
-        rows.append([clock_str(job.get('end')), 'E', 'ERROR',
-                     f"构建或发布失败: {job['error']}",
-                     f"提交: {rev}\n任务: {job.get('cloud_job') or job.get('local_job') or '—'}\n错误: {job['error']}"])
+        push(job.get('end') or base_ts + 2.0, 'E', 'ERROR',
+             f"构建或发布失败: {job['error']}",
+             f"提交: {rev}\n任务: {job.get('cloud_job') or job.get('local_job') or '—'}\n错误: {job['error']}")
+    timed.sort(key=lambda x: (x[0], x[1]))
+    rows = [x[2] for x in timed]
     trimmed = prioritize(rows, limit)
     rid = 'rins-' + rev[:12]
     return dict(id=rid, job=(work.name if work else rid), rev=rev, kind='nix',

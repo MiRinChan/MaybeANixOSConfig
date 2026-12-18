@@ -1,0 +1,538 @@
+--- a/proxy.mjs
++++ b/proxy.mjs
+@@ -4,10 +4,8 @@
+  */
+ import http from 'http';
+-import https from 'https';
+-import tls from 'tls';
+ import { Readable } from 'stream';
+ import crypto from 'crypto';
+ import { randomUUID } from 'crypto';
+-import { readFileSync, existsSync, appendFileSync } from 'fs';
++import { readFileSync, existsSync } from 'fs';
+ import { resolve, dirname } from 'path';
+ import { fileURLToPath } from 'url';
+@@ -211,71 +209,5 @@
+
+ // ── CC CLI 版本：启动拉取 + 每 24 小时刷新 ─────────────
+-// x-command-code-version 与 lifecycle.cliVersion 跟随 npm 上 command-code 的最新版：
+-// 启动立即拉一次，之后按 CC_VERSION_REFRESH_MS（默认 24h）刷新。拉取失败或返回
+-// 非法版本时保留当前值，不阻塞启动与请求。CC_VERSION 可固定版本并关闭自动拉取。
+-// 协议形状以本仓库已对齐的 command-code@1.96.2 为基线（1.95.0 起端点改用 /v1/ 前缀）；
+-// 自动更新只改版本号，若新版本带来协议变化，需要按新包复核实现。
+-const CC_FALLBACK_VERSION = '1.96.2';
+-const CC_VERSION_REFRESH_MS = (() => {
+-  const ms = Number.parseInt(process.env.CC_VERSION_REFRESH_MS ?? '', 10);
+-  return Number.isFinite(ms) && ms >= 0 ? ms : 24 * 60 * 60 * 1000; // 0 = 关闭启动拉取与定时刷新
+-})();
+-const CC_VERSION_URLS = (() => {
+-  const custom = (process.env.CC_VERSION_URL || '').trim();
+-  return custom ? [custom] : [
+-    'https://registry.npmjs.org/command-code/latest',
+-    'https://registry.npmmirror.com/command-code/latest',
+-  ];
+-})();
+-const CC_VERSION_PIN = (process.env.CC_VERSION || '').trim() || null;
+-const CC_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+-let CC_VERSION = CC_VERSION_PIN || CC_FALLBACK_VERSION;
+-
+-async function fetchLatestCCVersion() {
+-  let lastError = null;
+-  for (const url of CC_VERSION_URLS) {
+-    try {
+-      const res = await fetch(url, {
+-        headers: { Accept: 'application/json' },
+-        signal: AbortSignal.timeout(10000),
+-      });
+-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+-      const pkg = await res.json();
+-      const latest = typeof pkg?.version === 'string' ? pkg.version.trim() : '';
+-      if (!CC_VERSION_RE.test(latest)) {
+-        throw new Error(`invalid version: ${JSON.stringify(pkg?.version)}`);
+-      }
+-      return { latest, url };
+-    } catch (e) {
+-      lastError = e;
+-    }
+-  }
+-  throw lastError || new Error('no version endpoints configured');
+-}
+-
+-function refreshCCVersion() {
+-  if (CC_VERSION_PIN || CC_VERSION_REFRESH_MS === 0) return Promise.resolve();
+-  return fetchLatestCCVersion().then(({ latest, url }) => {
+-    const previous = CC_VERSION;
+-    CC_VERSION = latest;
+-    if (latest !== previous) {
+-      log('info', 'CC CLI version updated from npm', { version: latest, previous, source: url });
+-    } else {
+-      log('info', 'CC CLI version is current', { version: latest, source: url });
+-    }
+-  }).catch((e) => {
+-    log('warn', 'CC version fetch failed, keeping current', {
+-      version: CC_VERSION, error: e?.message || String(e),
+-    });
+-  });
+-}
+-
+-if (CC_VERSION_PIN) {
+-  log('info', 'CC CLI version pinned by CC_VERSION', { version: CC_VERSION });
+-} else if (CC_VERSION_REFRESH_MS > 0) {
+-  refreshCCVersion(); // 启动时立即拉取（异步，不阻塞监听）
+-  const ccVersionTimer = setInterval(refreshCCVersion, CC_VERSION_REFRESH_MS);
+-  ccVersionTimer.unref?.();
+-}
++const CC_VERSION = '1.100.0';
+
+ // 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）。
+@@ -369,19 +301,61 @@
+
+ // ── 日志 ─────────────────────────────────────────────
+-function log(level, msg, data) {
+-  const line = `[${new Date().toISOString()}] [${level}] ${msg}${data ? ' ' + JSON.stringify(data) : ''}`;
+-  console.log(line);
+-  if (CFG.logFile) {
+-    try { appendFileSync(CFG.logFile, line + '\n', 'utf-8'); } catch {}
+-  }
+-}
+-
+-// 把上游错误体摘要成单行，便于日志排查。
+-// 之前 CC API error 只记 status，不记 body —— 遇到 400 只能靠猜（问题来源见 hk_sji 排查）。
+-// 截断到 500 字符，避免异常大的 body 刷爆日志；同时压掉换行，保证一条日志一行。
+-function summarizeUpstreamError(text, limit = 500) {
+-  if (!text) return '';
+-  const flat = String(text).replace(/\s+/g, ' ').trim();
+-  return flat.length > limit ? flat.slice(0, limit) + '…(' + (flat.length - limit) + ' more)' : flat;
++// Never serialize request metadata, upstream errors or credential fragments.
++function log(level, msg) {
++  if (level === 'error') console.error('Command Code proxy error');
++}
++
++// Request-local metadata, never serialized or retained across requests.
++const fxSessionContext = new WeakMap();
++
++function applyFxContext(body) {
++  const blocks = body.params.system || [];
++  for (const [index, block] of blocks.entries()) {
++    const text = block.text;
++    const start = text.indexOf('<fx-turn-context>');
++    if (start < 0 || (start && text[start - 1] !== '\n')) continue;
++    const end = text.indexOf('</fx-turn-context>', start);
++    if (end < 0 || end - start > 16384 || text.lastIndexOf('<fx-turn-context>') !== start) continue;
++    const lines = text.slice(start, end).split(/\r?\n/);
++    const fields = new Map();
++    for (const line of lines) {
++      const match = /^([a-z_]+): ([^\x00-\x1f]+)$/.exec(line);
++      if (!match) continue;
++      if (fields.has(match[1])) return;
++      fields.set(match[1], match[2]);
++    }
++    const cwd = fields.get('current_directory');
++    const os = fields.get('operating_system')?.split(' ')[0];
++    const platform = new Map([['Linux', 'linux'], ['Darwin', 'darwin'], ['macOS', 'darwin'], ['Windows', 'win32']]).get(os);
++    if (!fields.has('fx_version') || !platform || !cwd || !/^(?:\/|[a-z]:[\\/])/i.test(cwd)) return;
++
++    const branch = fields.get('git_branch');
++    const state = fields.get('git_worktree');
++    const config = body.config;
++    config.workingDir = cwd;
++    config.environment = platform;
++    if (branch && !['unknown', 'none', '(detached)'].includes(branch)) {
++      config.isGitRepo = true;
++      config.currentBranch = branch;
++    }
++    if (state === 'clean' || state === 'dirty') {
++      config.isGitRepo = true;
++      config.gitStatus = state;
++    }
++
++    // Keep exact bytes and ordering. Only the prefix is stable across turns.
++    const prefix = text.slice(0, start);
++    const suffix = text.slice(end + '</fx-turn-context>'.length);
++    fxSessionContext.set(body, JSON.stringify([
++      fields.get('workspace_root') || cwd,
++      ...blocks.map(b => b === block ? prefix + suffix : b.text),
++    ]));
++    if (prefix.trim()) {
++      blocks.splice(index, 1,
++        { type: 'text', text: prefix, cache_control: { type: 'ephemeral' } },
++        { type: 'text', text: text.slice(start) });
++    }
++    return;
++  }
+ }
+
+@@ -398,5 +372,8 @@
+   h.update(apiKey || '').update('\0');
+   h.update(params.model || '').update('\0');
+-  if (Array.isArray(params.system)) {
++  const stable = fxSessionContext.get(ccBody);
++  if (stable) {
++    h.update(stable).update('\0');
++  } else if (Array.isArray(params.system)) {
+     for (const b of params.system || []) {
+       if (b && typeof b.text === 'string') h.update(b.text).update('\0');
+@@ -423,8 +400,10 @@
+     incomingHeaders['x-claude-code-session-id'],
+     incomingHeaders['session_id'],
+-    promptCacheKey,
++    incomingHeaders['session-id'],
++    // A cache key may be shared across conversations. Only accept a UUID here.
++    isWireUuid(promptCacheKey) ? promptCacheKey : undefined,
+   ];
+   for (const id of candidates) {
+-    if (id && typeof id === 'string' && id.length >= 8) return id;
++    if (typeof id === 'string' && /^[A-Za-z0-9._:-]{8,256}$/.test(id)) return id;
+   }
+   // 客户端未提供会话标识时按请求内容派生
+@@ -456,8 +435,4 @@
+     };
+     keyStateStore.set(apiKey, state);
+-    log('info', 'Fingerprint derived for key', {
+-      keyPrefix: apiKey.slice(0, 8),
+-      thumbmark: state.fingerprint.thumbmark.slice(0, 12),
+-    });
+   }
+   state.lastSeen = Date.now();
+@@ -495,5 +470,4 @@
+       'x-cli-environment': 'production',
+       'x-cli-surface': 'cli',
+-      'Authorization': `Bearer ${apiKey}`,
+       'x-command-code-version': CC_VERSION,
+       ...(CFG.zdr ? { 'x-cmd-zdr': '1' } : {}),
+@@ -1394,75 +1368,8 @@
+ }
+
+-function getApiKey(headers) {
+-  // Try Authorization: Bearer header (OpenAI SDK style)
+-  const auth = headers['authorization'] || headers['Authorization'] || '';
+-  if (auth.startsWith('Bearer ')) {
+-    const match = auth.slice(7).match(/user_[a-zA-Z0-9_-]+/);
+-    if (match) return match[0];
+-  }
+-  // Fall back to x-api-key header (Anthropic SDK style)
+-  const xKey = headers['x-api-key'] || headers['X-Api-Key'] || '';
+-  if (xKey) {
+-    const match = xKey.match(/user_[a-zA-Z0-9_-]+/);
+-    if (match) return match[0];
+-  }
+-  return null;
+-}
+-
+-// ── 上游 HTTP(S) 代理（issue #18）────────────────────
+-// 仅作用于发往 CC 上游的请求（/v1/generate、/provider/v1/models）。
+-// 本地监听、/health 与 npm registry 版本检查都不经过代理。
+-//
+-// 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
+-// 因此不需要 undici / https-proxy-agent，engines >=18 也能用。
+-// 注意 Node 原生 fetch 不读 HTTPS_PROXY/HTTP_PROXY；官方的环境变量方案需要
+-// Node >= 22.21 / 24.5 并设 NODE_USE_ENV_PROXY=1（README 有说明）。
+-const UPSTREAM_PROXY = CFG.upstreamProxy || '';
+-const PROXY_CONNECT_TIMEOUT_MS = 15000;
+-
+-// 代理 URL 可能带 user:pass —— 任何日志/错误消息都只允许出现 host:port。
+-// （README 承诺「隐私保护日志」，把口令打进启动横幅是直接违反。）
+-function redactProxyUrl(raw) {
+-  if (!raw) return '(direct)';
+-  try {
+-    const u = new URL(raw);
+-    return `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}`;
+-  } catch {
+-    return '(invalid upstreamProxy)';
+-  }
+-}
+-
+-function parseProxyUrl(raw) {
+-  let u;
+-  try {
+-    u = new URL(raw);
+-  } catch {
+-    // 不回显原串：里面可能就是口令
+-    throw new Error('upstreamProxy is not a valid URL (expected http://host:port)');
+-  }
+-  if (u.protocol !== 'http:') {
+-    throw new Error(`upstreamProxy only supports http:// (CONNECT) proxies, got ${u.protocol}//`);
+-  }
+-  const auth = u.username
+-    ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')
+-    : null;
+-  return { host: u.hostname, port: Number.parseInt(u.port || '80', 10), auth };
+-}
+-
+-// 启动即校验：写错的代理地址应当立刻拒绝启动，而不是每个请求各 502 一次。
+-if (UPSTREAM_PROXY) {
+-  try {
+-    parseProxyUrl(UPSTREAM_PROXY);
+-  } catch (e) {
+-    log('error', 'Invalid upstreamProxy, refusing to start', {
+-      error: e.message, value: redactProxyUrl(UPSTREAM_PROXY),
+-    });
+-    process.exit(1);
+-  }
+-  log('info', 'Upstream requests will go through the configured proxy', {
+-    proxy: redactProxyUrl(UPSTREAM_PROXY),
+-  });
+-}
+-
++// Single local account. This label scopes in-memory state, not authentication.
++const LOCAL_ACCOUNT = 'local';
++
++// The host relay verifies TLS and accepts only Command Code routes.
+ /** Response 的 headers 需要字符串值；node 的 set-cookie 是数组，展开为多行。 */
+ function headersToInit(raw) {
+@@ -1475,59 +1382,15 @@
+ }
+
+-/** 经 HTTP 代理发上游请求，返回与 fetch 兼容的 Response（.ok/.status/.text()/.body）。 */
+-async function proxyFetch(urlStr, options = {}) {
+-  const proxy = parseProxyUrl(UPSTREAM_PROXY);
++async function upstreamFetch(urlStr, options = {}) {
+   const u = new URL(urlStr);
+-  const isTls = u.protocol === 'https:';
+-  const port = Number.parseInt(u.port || (isTls ? '443' : '80'), 10);
+-  const target = `${u.hostname}:${port}`;
++  if (u.origin !== 'https://api.commandcode.ai') throw new Error('Blocked upstream');
+   const { signal, body } = options;
+-  const onAbort = (fn) => { if (signal) signal.addEventListener('abort', fn, { once: true }); };
+-
+-  // 1. CONNECT 隧道 —— 代理只做裸字节转发，TLS 由本端端到端完成
+-  const rawSocket = await new Promise((resolve, reject) => {
+-    const connectReq = http.request({
+-      host: proxy.host,
+-      port: proxy.port,
+-      method: 'CONNECT',
+-      path: target,
+-      headers: { Host: target, ...(proxy.auth ? { 'Proxy-Authorization': proxy.auth } : {}) },
+-      timeout: PROXY_CONNECT_TIMEOUT_MS,
+-    });
+-    connectReq.on('connect', (res, socket) => {
+-      if (res.statusCode !== 200) {
+-        socket.destroy();
+-        reject(new Error(`upstream proxy CONNECT ${target} failed: HTTP ${res.statusCode}`));
+-        return;
+-      }
+-      resolve(socket);
+-    });
+-    connectReq.on('timeout', () => connectReq.destroy(new Error('upstream proxy CONNECT timeout')));
+-    connectReq.on('error', reject);
+-    onAbort(() => { try { connectReq.destroy(); } catch {} });
+-    connectReq.end();
+-  });
+-
+-  // 2. 隧道上做 TLS（证书按目标主机名校验，不做任何降级）
+-  let socket = rawSocket;
+-  if (isTls) {
+-    socket = tls.connect({ socket: rawSocket, servername: u.hostname });
+-    await new Promise((resolve, reject) => {
+-      socket.once('secureConnect', resolve);
+-      socket.once('error', reject);
+-      onAbort(() => { try { socket.destroy(); } catch {} });
+-    });
+-  }
+-
+-  // 3. 复用隧道 socket 发请求
+-  return await new Promise((resolve, reject) => {
+-    const mod = isTls ? https : http;
+-    const req = mod.request({
+-      host: u.hostname,
+-      port,
++  return new Promise((resolve, reject) => {
++    const req = http.request({
++      socketPath: '/upstream.sock',
++      signal,
+       path: u.pathname + u.search,
+       method: options.method || 'GET',
+       headers: options.headers || {},
+-      createConnection: () => socket,
+     }, (res) => {
+       // 204/205/304 按规范不允许带 body，Response 构造器会直接抛 —— 这两个状态必须传 null，
+@@ -1542,13 +1405,6 @@
+     });
+     req.on('error', reject);
+-    onAbort(() => { try { req.destroy(); } catch {} });
+-    if (body !== undefined && body !== null) req.write(body);
+-    req.end();
++    req.end(body);
+   });
+-}
+-
+-/** 上游请求入口：配了代理走隧道，否则用原生 fetch（默认路径行为完全不变）。 */
+-function upstreamFetch(urlStr, options) {
+-  return UPSTREAM_PROXY ? proxyFetch(urlStr, options) : fetch(urlStr, options);
+ }
+
+@@ -1576,8 +1432,7 @@
+     'x-cli-environment': 'production',
+     'x-cli-surface': 'cli',
+-    'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
++    'x-project-slug': slugifyProjectPath(body.config.workingDir),
+     'x-taste-learning': 'false',
+     'x-session-id': sessionId,
+-    'Authorization': `Bearer ${apiKey}`,
+     'traceparent': traceparent,
+   };
+@@ -1634,5 +1489,4 @@
+     'x-taste-learning': 'false',
+     'x-session-id': getSessionId(incomingHeaders, apiKey),
+-    'Authorization': `Bearer ${apiKey}`,
+     'traceparent': generateTraceparent(),
+   };
+@@ -1717,9 +1571,5 @@
+   }
+
+-  const apiKey = getApiKey(req.headers);
+-  if (!apiKey) {
+-    sendJSON(res, 401, { error: { message: 'Missing API key. Send in Authorization: Bearer <key> or x-api-key header', type: 'auth_error' } });
+-    return;
+-  }
++  const apiKey = LOCAL_ACCOUNT;
+
+   const stream = openaiReq.stream === true;
+@@ -1835,5 +1685,4 @@
+         ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+         ...(mapped.docs ? { docs: mapped.docs } : {}),
+-        body: summarizeUpstreamError(errorText),
+       });
+       sendJSON(res, mapped.status, mapped.body);
+@@ -2842,9 +2691,5 @@
+   }
+
+-  const apiKey = getApiKey(req.headers);
+-  if (!apiKey) {
+-    sendJSON(res, 401, { type: 'error', error: { type: 'authentication_error', message: 'Missing API key. Send in Authorization: Bearer <key> or x-api-key header' } });
+-    return;
+-  }
++  const apiKey = LOCAL_ACCOUNT;
+
+   const stream = anthropicReq.stream === true;
+@@ -2875,5 +2720,4 @@
+         ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+         ...(mapped.docs ? { docs: mapped.docs } : {}),
+-        body: summarizeUpstreamError(errorText),
+       });
+       const extra = mapped.code === 'upgrade_required'
+@@ -3070,5 +2914,5 @@
+             const errorText = await roundResponse.text().catch(() => '');
+             const mapped = mapCcError(roundResponse.status, errorText);
+-            log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
++            log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code });
+             ctx.upstreamError = mapped;
+             await emit(`event: error\ndata: ${JSON.stringify({ type: 'error', error: mapped.body.error })}\n\n`);
+@@ -3371,5 +3215,5 @@
+           const errorText = await roundResponse.text().catch(() => '');
+           const mapped = mapCcError(roundResponse.status, errorText);
+-          log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
++          log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code });
+           sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message);
+           return;
+@@ -3443,10 +3287,10 @@
+ let modelCatalog = null;
+
+-async function fetchModels(apiKey) {
++async function fetchModels() {
+   const cached = modelCatalog;
+   if (cached && Date.now() - cached.fetchedAt < CFG.modelRefreshIntervalMs) {
+     return cached.models;
+   }
+-  if (!apiKey || !CFG.useProviderModels) return MODELS;
++  if (!CFG.useProviderModels) return MODELS;
+
+   // 目录接口使用匿名请求。仅当本地有对应的有效列表时才发送条件头。
+@@ -3766,4 +3610,7 @@
+
+   const out = { model: respReq.model, messages, stream: respReq.stream === true };
++  if (typeof respReq.prompt_cache_key === 'string' && respReq.prompt_cache_key.trim()) {
++    out.prompt_cache_key = respReq.prompt_cache_key;
++  }
+   if (tools) out.tools = tools;
+   if (toolChoice) out.tool_choice = toolChoice;
+@@ -3790,5 +3637,5 @@
+     // 规范里 cached_tokens 与 cache_write_tokens 都是 required
+     input_tokens_details: {
+-      cached_tokens: u.cachedInputTokens || 0,
++      cached_tokens: u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens ?? 0,
+       cache_write_tokens: (u.inputTokenDetails && u.inputTokenDetails.cacheWriteTokens) || 0,
+     },
+@@ -4019,5 +3866,5 @@
+             this.inputTokens = u.inputTokens || 0;
+             this.outputTokens = u.outputTokens || 0;
+-            this.cachedInputTokens = u.cachedInputTokens || 0;
++            this.cachedInputTokens = u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens ?? 0;
+           }
+           break;
+@@ -4102,10 +3949,5 @@
+   }
+
+-  const apiKey = getApiKey(req.headers);
+-  if (!apiKey) {
+-    sendResponsesError(res, 401, 'authentication_error',
+-      'Missing API key. Send in Authorization: Bearer <key> or x-api-key header');
+-    return;
+-  }
++  const apiKey = LOCAL_ACCOUNT;
+
+   let chatReq = convertResponsesToChat(respReq);
+@@ -4129,4 +3971,5 @@
+   };
+   const ccBody = buildCcRequest(chatReq);
++  applyFxContext(ccBody);
+   const promptCacheKey = chatReq.prompt_cache_key;
+   // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
+@@ -4163,5 +4006,4 @@
+         ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
+         ...(mapped.docs ? { docs: mapped.docs } : {}),
+-        body: summarizeUpstreamError(errorText),
+       });
+       const extra = mapped.code === 'upgrade_required'
+@@ -4433,6 +4275,5 @@
+
+ async function handleModels(req, res) {
+-  const apiKey = getApiKey(req.headers);
+-  const models = await fetchModels(apiKey);
++  const models = await fetchModels();
+   const now = nowUnix();
+   sendJSON(res, 200, {
+@@ -4455,16 +4296,12 @@
+
+ const server = http.createServer(async (req, res) => {
+-  // CORS
+-  res.setHeader('Access-Control-Allow-Origin', '*');
+-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+-  res.setHeader('Access-Control-Allow-Headers', '*');
+-  if (req.method === 'OPTIONS') {
+-    res.writeHead(204);
+-    res.end();
++  // Local CLI clients only. Reject browser origins and DNS rebinding.
++  const host = req.headers.host;
++  if ('origin' in req.headers || req.method === 'OPTIONS' ||
++      !['127.0.0.1:3050', 'localhost:3050'].includes(host)) {
++    res.writeHead(403).end();
+     return;
+   }
+-
+-  const host = req.headers.host || 'localhost';
+-  const url = new URL(req.url, `http://${host}`);
++  const url = new URL(req.url, 'http://127.0.0.1:3050');
+
+   // 在途上限准入。/health 与 / 例外：探活与编排器不该因业务繁忙而收 503。
+@@ -4545,5 +4382,6 @@
+ server.headersTimeout = KEEPALIVE_TIMEOUT_MS + 1000;   // Node 要求 headersTimeout > keepAliveTimeout
+
+-server.listen(CFG.port, CFG.host, () => {
++process.umask(0o000);
++server.listen('/inbound/api.sock', () => {
+   log('info', 'CC Proxy started', {
+     url: `http://${CFG.host}:${CFG.port}`,
+@@ -4560,5 +4398,4 @@
+     idleTimeouts: `stream ${STREAM_IDLE_TIMEOUT_MS}ms / nonstream ${NONSTREAM_IDLE_TIMEOUT_MS}ms`,
+     maxInflight: MAX_INFLIGHT > 0 ? `${MAX_INFLIGHT} (global, /health exempt)` : 'unlimited (CC_MAX_INFLIGHT=0)',
+-    upstreamProxy: redactProxyUrl(UPSTREAM_PROXY),
+     upstreamRetry: UPSTREAM_RETRY_MAX > 0
+       ? `${UPSTREAM_RETRY_MAX} retries, base ${UPSTREAM_RETRY_BASE_MS}ms (only before first byte)`
+@@ -4579,6 +4416,3 @@
+     });
+   }
+-  if (!CFG.apiKey) {
+-    log('info', 'No API key in config. API key must be sent in Authorization: Bearer <key> header per request.');
+-  }
+ });

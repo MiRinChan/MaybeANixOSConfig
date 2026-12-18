@@ -7,6 +7,7 @@
     age.keyFile = "/home/mirin/.config/sops/age/keys.txt";
     defaultSopsFile = repoRoot + "/ProgramData/SOPS/mirin.yaml";
     secrets = {
+      "commandcode/api-key" = {mode = "0400";};
       "fx/closedai-gemini-api-key" = {};
       "fx/closedai-claude-api-key" = {};
       "fx/closedai-grok-api-key" = {};

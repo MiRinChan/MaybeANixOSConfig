@@ -76,6 +76,7 @@ in {
     pnpm
     llm-agents.fx # Tiny, open, embeddable, native coding agent
     llm-agents.antigravity-cli
+    llm-agents.command-code
     texliveTeTeX
     sqlitebrowser
 

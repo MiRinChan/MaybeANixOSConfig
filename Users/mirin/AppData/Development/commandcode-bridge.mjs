@@ -6,6 +6,7 @@ import { chmodSync, lstatSync, readFileSync } from 'node:fs';
 
 const dir = process.env.RUNTIME_DIRECTORY;
 const allowed = new Set([
+  'GET /v1/quota',
   'GET /provider/v1/models?view=client',
   'POST /v1/fingerprint/record',
   'POST /v1/lifecycle-events',
@@ -19,7 +20,17 @@ const plans = [
   'individual-pro-v1', 'individual-provider', 'individual-max', 'individual-ultra', 'teams-pro',
 ];
 
-async function accountCatalog(key) {
+function quotaWindow(window) {
+  if (!window) return null;
+  const { used, cap, resetAt, exceeded } = window;
+  return {
+    used, cap, exceeded,
+    usedPercent: cap > 0 ? Number((used / cap * 100).toFixed(2)) : null,
+    resetAt: resetAt ? new Date(resetAt).toISOString() : null,
+  };
+}
+
+async function accountData(key, quota) {
   const signal = AbortSignal.timeout(8500);
   async function get(path, authenticated = true) {
     const response = await fetch('https://api.commandcode.ai' + path, {
@@ -36,9 +47,18 @@ async function accountCatalog(key) {
   const [subscription, balance, catalog] = await Promise.all([
     get('/v1/billing/subscriptions' + query),
     get('/v1/billing/credits' + query),
-    get('/provider/v1/models?view=client', false),
+    quota ? null : get('/provider/v1/models?view=client', false),
   ]);
   const { purchasedCredits, freeCredits, monthlyCredits } = balance.credits;
+  if (quota) {
+    const limits = balance.windowLimits;
+    return {
+      credits: { monthlyCredits, purchasedCredits, freeCredits },
+      currentPeriodEnd: subscription.data?.currentPeriodEnd ?? null,
+      fiveHour: quotaWindow(limits?.fiveHour),
+      weekly: quotaWindow(limits?.weekly),
+    };
+  }
   const extra = purchasedCredits > 0 || freeCredits > 0;
   const active = subscription.success && ['active', 'trialing', 'past_due'].includes(subscription.data?.status);
   const rank = active && monthlyCredits > 0 ? plans.indexOf(subscription.data.planId) : -1;
@@ -67,9 +87,9 @@ const upstream = http.createServer((req, res) => {
     return;
   }
   if (req.method === 'GET') {
-    accountCatalog(key).then(catalog => {
+    accountData(key, req.url === '/v1/quota').then(data => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(catalog));
+      res.end(JSON.stringify(data));
     }).catch(() => res.writeHead(503).end());
     return;
   }

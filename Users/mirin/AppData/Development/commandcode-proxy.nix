@@ -20,7 +20,8 @@
     name = "commandcode-proxy";
     config = {
       Cmd = [node "${proxy}"];
-      Env = ["CC_MAX_INFLIGHT=4"];
+      # Long FX compactions can pause before the first upstream token.
+      Env = ["CC_MAX_INFLIGHT=4" "CC_STREAM_IDLE_MS=180000"];
       User = "1000:1000";
     };
   };

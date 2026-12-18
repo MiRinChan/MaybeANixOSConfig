@@ -85,7 +85,7 @@
 +const CC_VERSION = '1.100.0';
 
  // 请求体大小上限：默认 100MB，可用环境变量 CC_MAX_BODY_MB 覆盖（正整数，单位 MB）。
-@@ -369,19 +301,61 @@
+@@ -369,19 +301,102 @@
 
  // ── 日志 ─────────────────────────────────────────────
 -function log(level, msg, data) {
@@ -104,8 +104,49 @@
 -  const flat = String(text).replace(/\s+/g, ' ').trim();
 -  return flat.length > limit ? flat.slice(0, limit) + '…(' + (flat.length - limit) + ' more)' : flat;
 +// Never serialize request metadata, upstream errors or credential fragments.
++import { AsyncLocalStorage } from 'node:async_hooks';
++const diagnostics = new AsyncLocalStorage();
++const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
++
++// Only fixed labels, local IDs and numbers may reach the journal.
++function record(stage, fields = {}, ctx = diagnostics.getStore()) {
++  if (!ctx) return;
++  console.log(JSON.stringify({ event: 'cc_request', id: ctx.id, stage,
++    elapsed_ms: Date.now() - ctx.start, ...fields }));
++}
++
++function noteError(kind, message, status) {
++  const ctx = diagnostics.getStore();
++  if (!ctx) return;
++  const text = typeof message === 'string' ? message : '';
++  const match = text.match(/maximum context length is (\d+) tokens.*?requested (\d+) tokens \((\d+) in the messages, (\d+) in the completion\)/i);
++  if (/maximum context length|context_length_exceeded|context window exceeded/i.test(text)) kind = 'context_limit';
++  else if (status === 429 || /rate.limit|quota exceeded/i.test(text)) kind = 'rate_limit';
++  else if (status === 401 || status === 403) kind = 'access_denied';
++  else if (/zero output tokens/i.test(text)) kind = 'empty_output';
++  ctx.error = kind;
++  record('error', { kind, status: count(status), ...(match ? {
++    limit: count(+match[1]), requested: count(+match[2]),
++    input_tokens: count(+match[3]), max_output_tokens: count(+match[4]),
++  } : {}) });
++}
++
++function observe(req, res, route, handler) {
++  const ctx = { id: randomUUID(), start: Date.now() };
++  record('start', { route, zdr: isZdr(req), bytes: count(Number(req.headers['content-length'])) }, ctx);
++  res.once('close', () => record('end', {
++    status: res.headersSent ? res.statusCode : null,
++    result: !res.writableFinished ? 'disconnected' : ctx.error ||
++      (res.statusCode >= 400 ? 'http_error' : 'finished'),
++    ...ctx.usage,
++  }, ctx));
++  return diagnostics.run(ctx, handler, req, res);
++}
++
 +function log(level, msg) {
-+  if (level === 'error') console.error('Command Code proxy error');
++  if (msg === 'Stream idle timeout') noteError('idle_timeout');
++  if (msg === 'Upstream stream incomplete') noteError('incomplete_stream');
++  if (level === 'error' && !diagnostics.getStore()?.error) noteError('proxy_error');
 +}
 +
 +// Request-local metadata, never serialized or retained across requests.
@@ -162,7 +203,7 @@
 +  }
  }
 
-@@ -398,5 +372,8 @@
+@@ -398,5 +413,8 @@
    h.update(apiKey || '').update('\0');
    h.update(params.model || '').update('\0');
 -  if (Array.isArray(params.system)) {
@@ -172,7 +213,7 @@
 +  } else if (Array.isArray(params.system)) {
      for (const b of params.system || []) {
        if (b && typeof b.text === 'string') h.update(b.text).update('\0');
-@@ -423,8 +400,10 @@
+@@ -423,8 +441,10 @@
      incomingHeaders['x-claude-code-session-id'],
      incomingHeaders['session_id'],
 -    promptCacheKey,
@@ -185,7 +226,7 @@
 +    if (typeof id === 'string' && /^[A-Za-z0-9._:-]{8,256}$/.test(id)) return id;
    }
    // 客户端未提供会话标识时按请求内容派生
-@@ -456,8 +435,4 @@
+@@ -456,8 +476,4 @@
      };
      keyStateStore.set(apiKey, state);
 -    log('info', 'Fingerprint derived for key', {
@@ -194,7 +235,7 @@
 -    });
    }
    state.lastSeen = Date.now();
-@@ -479,8 +454,9 @@
+@@ -479,8 +495,9 @@
  const INIT_JITTER_MS  = 2 * 60 * 60 * 1000;    // 2h 抖动
 
 -async function ensureInitialized(apiKey, signal) {
@@ -206,7 +247,7 @@
 +  if (now < state[timer]) return;
 
    try {
-@@ -495,7 +471,6 @@
+@@ -495,7 +512,6 @@
        'x-cli-environment': 'production',
        'x-cli-surface': 'cli',
 -      'Authorization': `Bearer ${apiKey}`,
@@ -215,14 +256,37 @@
 +      ...(zdr ? { 'x-cmd-zdr': '1' } : {}),
      };
      const fingerprint = state.fingerprint || {};
-@@ -533,5 +508,5 @@
+@@ -533,5 +549,5 @@
      // 成功：8h + 2h 随机抖动
      const jitter = Math.floor(Math.random() * INIT_JITTER_MS);
 -    state.nextInitAt = Date.now() + INIT_REFRESH_MS + jitter;
 +    state[timer] = Date.now() + INIT_REFRESH_MS + jitter;
      log('info', 'Fingerprint/lifecycle next refresh', { nextIn: `${(INIT_REFRESH_MS + jitter) / 3600000}h` });
    } catch (e) {
-@@ -1394,75 +1369,8 @@
+@@ -1095,4 +1111,10 @@
+ // - outputTokens=0 → zero everything (anti false billing)
+ function normalizeUsage(u) {
++  const ctx = diagnostics.getStore();
++  if (ctx && u) ctx.usage = {
++    input_tokens: count(u.inputTokens), output_tokens: count(u.outputTokens),
++    cache_read_tokens: count(u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens),
++    cache_write_tokens: count(u.inputTokenDetails?.cacheWriteTokens),
++  };
+   if (!u) return;
+   const ot = Number(u.outputTokens);
+@@ -1194,4 +1216,5 @@
+
+ function mapCcError(ccStatus, ccBody) {
++  noteError('upstream_http', ccBody, ccStatus);
+   let mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
+   let message = `CC API error (${ccStatus})`;
+@@ -1258,4 +1281,5 @@
+     : (Number.isInteger(event.error?.statusCode) ? event.error.statusCode : null);
+   const ccStatus = reportedStatus ?? 502;
++  noteError('upstream_event', message, reportedStatus);
+   const mapped = CC_STATUS_MAP[ccStatus] || { status: 502, type: 'upstream_error' };
+
+@@ -1394,75 +1418,8 @@
  }
 
 -function getApiKey(headers) {
@@ -302,7 +366,7 @@
 +// The host relay verifies TLS and accepts only Command Code routes.
  /** Response 的 headers 需要字符串值；node 的 set-cookie 是数组，展开为多行。 */
  function headersToInit(raw) {
-@@ -1475,59 +1383,15 @@
+@@ -1475,59 +1432,15 @@
  }
 
 -/** 经 HTTP 代理发上游请求，返回与 fetch 兼容的 Response（.ok/.status/.text()/.body）。 */
@@ -368,7 +432,7 @@
 -      createConnection: () => socket,
      }, (res) => {
        // 204/205/304 按规范不允许带 body，Response 构造器会直接抛 —— 这两个状态必须传 null，
-@@ -1542,13 +1406,6 @@
+@@ -1542,13 +1455,6 @@
      });
      req.on('error', reject);
 -    onAbort(() => { try { req.destroy(); } catch {} });
@@ -383,7 +447,7 @@
 -  return UPSTREAM_PROXY ? proxyFetch(urlStr, options) : fetch(urlStr, options);
  }
 
-@@ -1576,8 +1433,7 @@
+@@ -1576,8 +1482,7 @@
      'x-cli-environment': 'production',
      'x-cli-surface': 'cli',
 -    'x-project-slug': slugifyProjectPath(DEVICE_PROFILE.projectDir),
@@ -393,13 +457,26 @@
 -    'Authorization': `Bearer ${apiKey}`,
      'traceparent': traceparent,
    };
-@@ -1634,5 +1490,4 @@
+@@ -1587,4 +1492,6 @@
+   }
+
++  record('generate', { max_output_tokens: count(body.params.max_tokens),
++    messages: count(body.params.messages?.length), stream: body.params.stream === true });
+   const response = await upstreamFetch(url, {
+     method: 'POST',
+@@ -1594,4 +1501,5 @@
+   });
+
++  record('upstream', { status: response.status });
+   return response;
+ }
+@@ -1634,5 +1542,4 @@
      'x-taste-learning': 'false',
      'x-session-id': getSessionId(incomingHeaders, apiKey),
 -    'Authorization': `Bearer ${apiKey}`,
      'traceparent': generateTraceparent(),
    };
-@@ -1717,9 +1572,5 @@
+@@ -1717,9 +1624,5 @@
    }
 
 -  const apiKey = getApiKey(req.headers);
@@ -410,26 +487,26 @@
 +  const apiKey = LOCAL_ACCOUNT;
 
    const stream = openaiReq.stream === true;
-@@ -1730,4 +1581,5 @@
+@@ -1730,4 +1633,5 @@
    // 构建 CC 请求体
    const ccBody = buildCcRequest(openaiReq);
 +  if (!await checkZdrModel(req, res, ccBody.params.model)) return;
    // issue #20：ccBody 建好后，openaiReq 这棵 20MB 级对象树只剩 prompt_cache_key 还被用到。
    // 先取出该值再断开引用，让这一份副本可以更早被 GC 回收（原来是整段请求期间一直活着）。
-@@ -1824,5 +1676,5 @@
+@@ -1824,5 +1728,5 @@
    try {
      // 首次初始化（fingerprint + lifecycle）
 -    await ensureInitialized(apiKey, abortController.signal);
 +    await ensureInitialized(apiKey, abortController.signal, isZdr(req));
      // 转发到 CC API（传入客户端 headers，用于提取 session ID）
      const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
-@@ -1835,5 +1687,4 @@
+@@ -1835,5 +1739,4 @@
          ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
          ...(mapped.docs ? { docs: mapped.docs } : {}),
 -        body: summarizeUpstreamError(errorText),
        });
        sendJSON(res, mapped.status, mapped.body);
-@@ -2842,9 +2693,5 @@
+@@ -2842,9 +2745,5 @@
    }
 
 -  const apiKey = getApiKey(req.headers);
@@ -440,40 +517,40 @@
 +  const apiKey = LOCAL_ACCOUNT;
 
    const stream = anthropicReq.stream === true;
-@@ -2854,4 +2701,5 @@
+@@ -2854,4 +2753,5 @@
    let openaiReq = convertAnthropicToOpenAI(anthropicReq);
    let ccBody = buildCcRequest(openaiReq); // 搜索循环每轮追加历史后重建
 +  if (!await checkZdrModel(req, res, ccBody.params.model)) return;
 
    const abortController = new AbortController();
-@@ -2865,5 +2713,5 @@
+@@ -2865,5 +2765,5 @@
    try {
      // 首次初始化（fingerprint + lifecycle）
 -    await ensureInitialized(apiKey, abortController.signal);
 +    await ensureInitialized(apiKey, abortController.signal, isZdr(req));
      const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal);
 
-@@ -2875,5 +2723,4 @@
+@@ -2875,5 +2775,4 @@
          ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
          ...(mapped.docs ? { docs: mapped.docs } : {}),
 -        body: summarizeUpstreamError(errorText),
        });
        const extra = mapped.code === 'upgrade_required'
-@@ -3070,5 +2917,5 @@
+@@ -3070,5 +2969,5 @@
              const errorText = await roundResponse.text().catch(() => '');
              const mapped = mapCcError(roundResponse.status, errorText);
 -            log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
 +            log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code });
              ctx.upstreamError = mapped;
              await emit(`event: error\ndata: ${JSON.stringify({ type: 'error', error: mapped.body.error })}\n\n`);
-@@ -3371,5 +3218,5 @@
+@@ -3371,5 +3270,5 @@
            const errorText = await roundResponse.text().catch(() => '');
            const mapped = mapCcError(roundResponse.status, errorText);
 -          log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
 +          log('error', 'CC API error (web search round)', { status: roundResponse.status, code: mapped.code });
            sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message);
            return;
-@@ -3443,27 +3290,14 @@
+@@ -3443,27 +3342,14 @@
  let modelCatalog = null;
 
 -async function fetchModels(apiKey) {
@@ -506,7 +583,7 @@
 +    });
      if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-@@ -3474,9 +3308,9 @@
+@@ -3474,9 +3360,9 @@
        throw new Error('Invalid catalog version');
      }
 -    if (!Array.isArray(data.data) || !data.data.length ||
@@ -520,7 +597,7 @@
 +    const models = data.data.map(m => ({ id: m.id, name: m.name || m.id, zdr: m.zdr === true }));
      if (modelCatalog !== cached) return modelCatalog.models;
      modelCatalog = { models, version, fetchedAt: Date.now() };
-@@ -3484,8 +3318,6 @@
+@@ -3484,8 +3370,6 @@
      return models;
    } catch (e) {
 -    log('warn', 'Provider models fetch failed', {
@@ -531,7 +608,7 @@
 +    return null;
    }
  }
-@@ -3766,4 +3598,7 @@
+@@ -3766,4 +3650,7 @@
 
    const out = { model: respReq.model, messages, stream: respReq.stream === true };
 +  if (typeof respReq.prompt_cache_key === 'string' && respReq.prompt_cache_key.trim()) {
@@ -539,21 +616,33 @@
 +  }
    if (tools) out.tools = tools;
    if (toolChoice) out.tool_choice = toolChoice;
-@@ -3790,5 +3625,5 @@
+@@ -3790,5 +3677,5 @@
      // 规范里 cached_tokens 与 cache_write_tokens 都是 required
      input_tokens_details: {
 -      cached_tokens: u.cachedInputTokens || 0,
 +      cached_tokens: u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens ?? 0,
        cache_write_tokens: (u.inputTokenDetails && u.inputTokenDetails.cacheWriteTokens) || 0,
      },
-@@ -4019,5 +3854,5 @@
+@@ -4019,5 +3906,5 @@
              this.inputTokens = u.inputTokens || 0;
              this.outputTokens = u.outputTokens || 0;
 -            this.cachedInputTokens = u.cachedInputTokens || 0;
 +            this.cachedInputTokens = u.cachedInputTokens ?? u.inputTokenDetails?.cacheReadTokens ?? 0;
            }
            break;
-@@ -4102,10 +3937,5 @@
+@@ -4062,4 +3949,5 @@
+       const truncated = finishReason === 'length';
+       const paused = finishReason === 'pause_turn';
++      if (truncated || paused) noteError(truncated ? 'length' : 'pause_turn');
+       out.push(sse(truncated || paused ? 'response.incomplete' : 'response.completed', {
+         response: Object.assign(baseResponse(truncated || paused ? 'incomplete' : 'completed', doneItems.slice()), {
+@@ -4073,4 +3961,5 @@
+     },
+     fail(message) {
++      if (!diagnostics.getStore()?.error) noteError('response_failed', message);
+       if (!createdSent) return [];
+       return [sse('response.failed', {
+@@ -4102,10 +3991,5 @@
    }
 
 -  const apiKey = getApiKey(req.headers);
@@ -565,27 +654,33 @@
 +  const apiKey = LOCAL_ACCOUNT;
 
    let chatReq = convertResponsesToChat(respReq);
-@@ -4129,4 +3959,6 @@
+@@ -4118,4 +4002,5 @@
+   const model = chatReq.model || 'deepseek/deepseek-v4-flash';
+   const responseId = newResponsesId('resp_');
++  record('responses', { response_id: responseId, stream });
+   const created = nowUnix();
+   const echoOpts = {
+@@ -4129,4 +4014,6 @@
    };
    const ccBody = buildCcRequest(chatReq);
 +  if (!await checkZdrModel(req, res, ccBody.params.model)) return;
 +  applyFxContext(ccBody);
    const promptCacheKey = chatReq.prompt_cache_key;
    // respReq 是 Codex/客户端送来的完整会话，比 chatReq 还大一份，及时释放避免内存驻留
-@@ -4153,5 +3985,5 @@
+@@ -4153,5 +4040,5 @@
 
    try {
 -    await ensureInitialized(apiKey, abortController.signal);
 +    await ensureInitialized(apiKey, abortController.signal, isZdr(req));
      const ccResponse = await forwardToCC(ccBody, apiKey, req.headers, abortController.signal, promptCacheKey);
 
-@@ -4163,5 +3995,4 @@
+@@ -4163,5 +4050,4 @@
          ...(mapped.minVersion ? { minVersion: mapped.minVersion } : {}),
          ...(mapped.docs ? { docs: mapped.docs } : {}),
 -        body: summarizeUpstreamError(errorText),
        });
        const extra = mapped.code === 'upgrade_required'
-@@ -4432,11 +4263,29 @@
+@@ -4432,11 +4318,29 @@
  }
 
 +function isZdr(req) {
@@ -618,7 +713,7 @@
 +    data: models.filter(m => !isZdr(req) || m.zdr).map(m => ({
        id: m.id,
        object: 'model',
-@@ -4455,16 +4304,18 @@
+@@ -4455,16 +4359,18 @@
 
  const server = http.createServer(async (req, res) => {
 -  // CORS
@@ -647,7 +742,31 @@
 +  if (url.searchParams.get('zdr') === '1') req.headers['x-cmd-zdr'] = '1';
 
    // 在途上限准入。/health 与 / 例外：探活与编排器不该因业务繁忙而收 503。
-@@ -4545,5 +4396,6 @@
+@@ -4496,9 +4402,20 @@
+   try {
+     if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
+-      await handleChatCompletions(req, res);
++      await observe(req, res, url.pathname, handleChatCompletions);
+     } else if (url.pathname === '/v1/messages' && req.method === 'POST') {
+-      await handleMessages(req, res);
++      await observe(req, res, url.pathname, handleMessages);
+     } else if (url.pathname === '/v1/responses' && req.method === 'POST') {
+-      await handleResponses(req, res);
++      await observe(req, res, url.pathname, handleResponses);
++    } else if (url.pathname === '/v1/quota' && req.method === 'GET') {
++      res.setHeader('Cache-Control', 'no-store');
++      try {
++        const reply = await upstreamFetch(`${CFG.apiBase}/v1/quota`, {
++          signal: AbortSignal.timeout(10000),
++        });
++        if (!reply.ok) throw new Error('Quota unavailable');
++        sendJSON(res, 200, await reply.json());
++      } catch {
++        sendJSON(res, 503, { error: { message: 'Quota unavailable' } });
++      }
+     } else if (url.pathname === '/v1/models' && req.method === 'GET') {
+       await handleModels(req, res);
+@@ -4545,5 +4462,6 @@
  server.headersTimeout = KEEPALIVE_TIMEOUT_MS + 1000;   // Node 要求 headersTimeout > keepAliveTimeout
 
 -server.listen(CFG.port, CFG.host, () => {
@@ -655,13 +774,13 @@
 +server.listen('/inbound/api.sock', () => {
    log('info', 'CC Proxy started', {
      url: `http://${CFG.host}:${CFG.port}`,
-@@ -4560,5 +4412,4 @@
+@@ -4560,5 +4478,4 @@
      idleTimeouts: `stream ${STREAM_IDLE_TIMEOUT_MS}ms / nonstream ${NONSTREAM_IDLE_TIMEOUT_MS}ms`,
      maxInflight: MAX_INFLIGHT > 0 ? `${MAX_INFLIGHT} (global, /health exempt)` : 'unlimited (CC_MAX_INFLIGHT=0)',
 -    upstreamProxy: redactProxyUrl(UPSTREAM_PROXY),
      upstreamRetry: UPSTREAM_RETRY_MAX > 0
        ? `${UPSTREAM_RETRY_MAX} retries, base ${UPSTREAM_RETRY_BASE_MS}ms (only before first byte)`
-@@ -4579,6 +4430,3 @@
+@@ -4579,6 +4496,3 @@
      });
    }
 -  if (!CFG.apiKey) {

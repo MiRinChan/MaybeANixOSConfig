@@ -13,32 +13,69 @@ const allowed = new Set([
   'POST /v1/web-search',
 ]);
 
+// Order and credit override follow command-code 1.100.0 evaluateModelAccess.
+const plans = [
+  'individual-go', 'individual-go-v1', 'individual-goat', 'individual-pro',
+  'individual-pro-v1', 'individual-provider', 'individual-max', 'individual-ultra', 'teams-pro',
+];
+
+async function accountCatalog(key) {
+  const signal = AbortSignal.timeout(8500);
+  async function get(path, authenticated = true) {
+    const response = await fetch('https://api.commandcode.ai' + path, {
+      signal, redirect: 'error',
+      headers: authenticated ? { authorization: 'Bearer ' + key } : {},
+    });
+    if (!response.ok) throw new Error('Catalog lookup failed');
+    return response.json();
+  }
+  // Billing endpoints stay host-only. Never return account data to the container.
+  const identity = await get('/v1/whoami');
+  if (!identity.success) throw new Error('Account lookup failed');
+  const query = identity.org?.id ? '?orgId=' + encodeURIComponent(identity.org.id) : '';
+  const [subscription, balance, catalog] = await Promise.all([
+    get('/v1/billing/subscriptions' + query),
+    get('/v1/billing/credits' + query),
+    get('/provider/v1/models?view=client', false),
+  ]);
+  const { purchasedCredits, freeCredits, monthlyCredits } = balance.credits;
+  const extra = purchasedCredits > 0 || freeCredits > 0;
+  const active = subscription.success && ['active', 'trialing', 'past_due'].includes(subscription.data?.status);
+  const rank = active && monthlyCredits > 0 ? plans.indexOf(subscription.data.planId) : -1;
+  const data = catalog.data.filter(model => {
+    if (model.hidden) return false;
+    const required = plans.indexOf(model.minimumPlan);
+    return extra || (required >= 0 && required <= rank);
+  });
+  return { catalogVersion: catalog.catalogVersion, data };
+}
+
 const upstream = http.createServer((req, res) => {
   if (!allowed.has(req.method + ' ' + req.url)) {
     res.writeHead(403).end();
     return;
   }
-  // Never use a client-supplied authority or follow redirects.
-  const headers = { ...req.headers, host: 'api.commandcode.ai' };
-  // Keep discovery anonymous and ignore any credential supplied by a client.
-  delete headers.authorization;
+  let key;
+  try {
+    key = readFileSync(process.env.COMMANDCODE_KEY_FILE, 'utf8').trim();
+  } catch {
+    // Missing and malformed secrets produce the same error.
+  }
+  if (!key || !/^user_[A-Za-z0-9_-]+$/.test(key)) {
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end('{"error":{"message":"Command Code credential unavailable"}}');
+    return;
+  }
+  if (req.method === 'GET') {
+    accountCatalog(key).then(catalog => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(catalog));
+    }).catch(() => res.writeHead(503).end());
+    return;
+  }
+  const headers = { ...req.headers, host: 'api.commandcode.ai', authorization: 'Bearer ' + key };
   delete headers['x-api-key'];
   delete headers['proxy-authorization'];
-  if (req.method === 'POST') {
-    // Read through the SOPS symlink on each request so rotations take effect.
-    let key;
-    try {
-      key = readFileSync(process.env.COMMANDCODE_KEY_FILE, 'utf8').trim();
-    } catch {
-      // Use the same generic error for missing and malformed secrets.
-    }
-    if (!key || !/^user_[A-Za-z0-9_-]+$/.test(key)) {
-      res.writeHead(503, { 'Content-Type': 'application/json' });
-      res.end('{"error":{"message":"Command Code credential unavailable"}}');
-      return;
-    }
-    headers.authorization = 'Bearer ' + key;
-  }
   delete headers.connection;
   delete headers['transfer-encoding'];
   const out = https.request({

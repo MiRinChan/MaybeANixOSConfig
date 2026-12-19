@@ -13,7 +13,6 @@
   defaultFeatures = [
     "appshots"
     "chatgpt-dil-markdown-fallback"
-    "chatgpt-sidebar-separate-history"
     "codex-micro"
     "wayland-global-shortcuts"
     "node-repl-reaper"

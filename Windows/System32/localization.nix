@@ -1,12 +1,28 @@
-{pkgs, ...}: {
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}: {
   # 设置时区
-  time.timeZone = "Asia/Shanghai";
+  time.timeZone = "Asia/Tokyo";
   i18n = {
     # 语言和编码
     defaultLocale = "en_US.UTF-8";
+    extraLocaleSettings = lib.genAttrs [
+      "LC_ADDRESS"
+      "LC_MEASUREMENT"
+      "LC_MONETARY"
+      "LC_NAME"
+      "LC_NUMERIC"
+      "LC_PAPER"
+      "LC_TELEPHONE"
+      "LC_TIME"
+    ] (_: "ja_JP.UTF-8");
     supportedLocales = [
       "C.UTF-8/UTF-8"
       "en_US.UTF-8/UTF-8"
+      "ja_JP.UTF-8/UTF-8"
       "zh_CN.UTF-8/UTF-8"
     ];
     # 你永远都是中国人！
@@ -23,6 +39,14 @@
         fcitx5-pinyin-minecraft
       ];
     };
+  };
+
+  environment.etc."xdg/plasma-localerc".text = lib.generators.toINI {} {
+    Formats =
+      config.i18n.extraLocaleSettings
+      // {
+        LANG = config.i18n.defaultLocale;
+      };
   };
 
   environment.etc."xdg/kwinrc".text = ''

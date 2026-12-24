@@ -20,6 +20,11 @@ in {
     overrideStrategy = "asDropin";
     text = ''
       [Service]
+      CPUWeight=10
+      CPUQuota=25%
+      IOWeight=10
+      IOReadBandwidthMax=/dev/mapper/cryptroot 25M
+      IOWriteBandwidthMax=/dev/mapper/cryptroot 5M
       # Leave room for the extractor to finish a batch before reclaim kicks in.
       MemoryHigh=1536M
       MemoryMax=2G

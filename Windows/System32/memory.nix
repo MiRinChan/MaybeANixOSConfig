@@ -28,22 +28,35 @@
     serviceConfig.OOMScoreAdjust = oomScoreAdjust;
   };
 in {
-  # High-priority zstd ZRAM in front of the existing NVMe disk swap partition (prio -1),
-  # matching Android's compressed-RAM-first memory management model.
+  # High-priority zstd ZRAM in front of the existing NVMe disk swap partition (prio -1).
+  # Reduced from 50% to 30% to lower compression overhead and leave more room for
+  # active working sets in physical RAM. 32GB * 30% = ~10GB ZRAM (compressed storage).
   zramSwap = {
     enable = true;
     algorithm = "zstd";
-    memoryPercent = 50;
+    memoryPercent = 30;
     priority = 100;
   };
 
   boot.kernel.sysctl = {
-    # Prefer compressing cold anonymous pages into fast ZRAM before evicting active file cache.
-    "vm.swappiness" = 100;
+    # Lowered from 100 to 60: balance between keeping frequently-accessed pages in RAM
+    # and using compressed swap for cold pages. This reduces thrashing when multiple
+    # heavy workloads (VM + Android emulator + browser) compete for memory.
+    "vm.swappiness" = 60;
     # Single-page swap-in avoids wasted read-ahead overhead on RAM-backed ZRAM.
     "vm.page-cluster" = 0;
     "vm.watermark_boost_factor" = 0;
     "vm.watermark_scale_factor" = 125;
+
+    # Dirty page write-back tuning: prevent I/O storms that freeze the desktop.
+    # Start background writeback earlier (10% vs default 20%) and force sync earlier
+    # (20% vs default 40%) to maintain I/O headroom for interactive workloads.
+    "vm.dirty_background_ratio" = 10;
+    "vm.dirty_ratio" = 20;
+    # Reduce dirty page lifetime from 30s to 15s: flush writes sooner to avoid
+    # large bursts that block interactive I/O (opening apps, switching windows).
+    "vm.dirty_writeback_centisecs" = 1500; # 15 seconds
+    "vm.dirty_expire_centisecs" = 1500; # 15 seconds
   };
 
   # Use nohang as the sole userspace OOM handler (avoid conflicting with systemd-oomd).

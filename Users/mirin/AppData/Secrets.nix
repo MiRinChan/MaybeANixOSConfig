@@ -1,8 +1,21 @@
 {
   config,
+  pkgs,
   repoRoot,
   ...
-}: {
+}: let
+  sopsEdit = pkgs.writeShellScriptBin "sops-edit" ''
+    if [[ $# -eq 0 ]]; then
+      set -- /home/mirin/nixos-config/ProgramData/SOPS/mirin.yaml
+    fi
+    exec env \
+      SOPS_AGE_KEY_FILE="''${SOPS_AGE_KEY_FILE:-/home/mirin/.config/sops/age/keys.txt}" \
+      EDITOR="edit" \
+      ${pkgs.sops}/bin/sops "$@"
+  '';
+in {
+  home.packages = [sopsEdit];
+
   sops = {
     age.keyFile = "/home/mirin/.config/sops/age/keys.txt";
     defaultSopsFile = repoRoot + "/ProgramData/SOPS/mirin.yaml";

@@ -11,7 +11,7 @@
 | 改字体回退 | [typography.conf](../Windows/System32/windows-modern/typography.conf) | 主题字体规则仅在启用对应资源时安装。系统字体在[Windows/Fonts](../Windows/Fonts/default.nix)。 |
 | 调整内存策略 | [memory.nix](../Windows/System32/memory.nix) | [nohang.conf](../Windows/System32/nohang.conf)定义进程优先级和阈值。Baloo的独立内存限制在[services.nix](../Windows/System32/services.nix)。 |
 | 改代理、出口和虚拟机隔离 | [network-routing.nix](../Program%20Files/Services/network-routing.nix) | [Throne](../Program%20Files/Services/throne.nix)负责启动器，[Tailscale](../Program%20Files/Services/tailscale.nix)负责包和防火墙，[NTP](../Program%20Files/Services/ntp-wifi.nix)负责Wi-Fi路由。跨服务的标记和规则优先级集中在入口。 |
-| 改应用和启动项 | [Applications.nix](../Users/mirin/AppData/Applications.nix) | 系统级Flatpak仓库、重试和权限在[flatpak.nix](../Windows/System32/flatpak.nix)。翻译参数在[tsuyaku.toml](../Users/mirin/AppData/Media/tsuyaku.toml)，不要写入密钥。 |
+| 改应用和启动项 | [Applications.nix](../Users/mirin/AppData/Applications.nix) | 系统级Flatpak仓库、重试和权限在[flatpak.nix](../Windows/System32/flatpak.nix)。 |
 | 改终端字体、颜色和快捷键 | [emulators.nix](../Users/mirin/AppData/Terminal/emulators.nix) | Kitty和Ghostty共用调色板。Zsh、提示符和别名在[shell.nix](../Users/mirin/AppData/Terminal/shell.nix)，分屏和窗口标题在[tmux.nix](../Users/mirin/AppData/Terminal/tmux.nix)。 |
 | 改云盘挂载点或配额 | [cloud-drives.nix](../Users/mirin/AppData/cloud-drives.nix) | `drives`定义各盘，`cacheGB`定义共享缓存镜像大小。[挂载脚本](../Users/mirin/AppData/cloud-mount-scripts.nix)会拒绝大小不符的旧镜像。改容量前须另行安排迁移并核实待上传数据。 |
 

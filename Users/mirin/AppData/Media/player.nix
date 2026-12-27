@@ -20,6 +20,8 @@
       enable = true;
       package = pkgs.symlinkJoin {
         name = "obs-studio-${pkgs.obs-studio.version}-gpu";
+        pname = "obs-studio";
+        version = pkgs.obs-studio.version;
         paths = [pkgs.obs-studio];
         nativeBuildInputs = [pkgs.makeWrapper];
         postBuild = ''

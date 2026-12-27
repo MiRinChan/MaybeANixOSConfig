@@ -81,6 +81,22 @@
     });
 
     iloader = inputs.nixpkgs-master.legacyPackages.${prev.stdenv.hostPlatform.system}.iloader;
+
+    # fastmcp 3.4.7 snapshots OAuthClientInformationFull without the `issuer` field
+    # added in mcp 2.3.0, so its storage test fails on an upstream schema mismatch.
+    python314Packages = prev.python314Packages.overrideScope (_pythonFinal: pythonPrev: {
+      fastmcp-slim = pythonPrev.fastmcp-slim.overridePythonAttrs (old: {
+        meta = (old.meta or {}) // {broken = false;};
+      });
+      fastmcp = pythonPrev.fastmcp.overridePythonAttrs (old: {
+        disabledTests = (old.disabledTests or []) ++ ["test_storage_data_structure"];
+      });
+    });
+
+    # nixpkgs pins the v2.9.0 tag but the tree's pyproject.toml declares 2026.12.18.
+    mcp-server-git = prev.mcp-server-git.overridePythonAttrs (_old: {
+      version = "2026.12.18";
+    });
   };
 
   # When applied, the unstable nixpkgs set (declared in the flake inputs) will

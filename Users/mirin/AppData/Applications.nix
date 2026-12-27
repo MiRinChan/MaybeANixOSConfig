@@ -46,7 +46,6 @@ in {
     d209.veracrypt # 磁盘加密
     stable.qgis # 地理信息系统
     scrcpy3 # Android 屏传
-    tsuyaku # Wayland 实时音频翻译
     tsukimi # emby
     tail-tray # Tailscale 的 Plasma 托盘客户端
     graalvmPackages.graalvm-ce
@@ -111,11 +110,6 @@ in {
     pciutils # provide lspci
     usbutils # provide lsusb
   ];
-
-  xdg.configFile."tsuyaku/config.toml" = {
-    force = true;
-    text = builtins.readFile ./Media/tsuyaku.toml;
-  };
 
   # Autostart Throne minimized in the Plasma tray without auto-enabling TUN/proxy.
   # Lowercase `throne.desktop` generates `app-throne@autostart.service` under

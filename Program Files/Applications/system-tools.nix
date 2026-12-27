@@ -13,7 +13,6 @@
     easyeffects
     qpwgraph # PipeWire patchbay
     alsa-utils # provide CLI
-    devenv
     kdePackages.filelight # Quickly visualize your disk space usage
     # Plasma already supplies Qt Virtual Keyboard, Orca and Speech Dispatcher.
     maliit-keyboard # Wayland virtual keyboard
@@ -48,7 +47,10 @@
     bun
     nodejs # Required by the local Data Analytics MCP server used by Codex.
     # Keep the common agent/runtime CLI surface available outside user profiles.
-    python3
+    # documentation.doc.enable makes buildEnv pull python3.doc (passthru), whose
+    # Sphinx build fails on 3.14.11 + Sphinx 9.2 (missing tools/static/search_scorer.js).
+    # Drop removeAttrs once python3.doc builds again.
+    (builtins.removeAttrs python3 ["doc"])
     ripgrep
     fd
     yq-go

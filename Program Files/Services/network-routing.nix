@@ -4,7 +4,16 @@
   pkgs,
   repoRoot,
   ...
-}: {
+}: let
+  tsPriorityBpf = pkgs.runCommand "ts-priority-bpf" {} ''
+    mkdir -p "$out"
+    ${pkgs.llvmPackages.clang-unwrapped}/bin/clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
+      -I${pkgs.libbpf}/include \
+      -I${pkgs.linuxHeaders}/include \
+      -c ${repoRoot + "/Program Files/Scripts/ts-priority-bpf.c"} \
+      -o "$out/ts-priority-bpf.o"
+  '';
+in {
   imports = [
     ./ntp-wifi.nix
     ./throne.nix
@@ -16,6 +25,10 @@
   # - Leave Tailscale's table 52 rule (pref 5270) intact so unmarked `ip route get`
   #   queries (used by coding-vm/audit-vm startup and runtime guards) continue to
   #   observe tailscale0 when an exit node is active.
+  # - Mark TCP/connected-UDP sockets at connect() time via cgroup/connect{4,6}
+  #   eBPF so connect() sees 0x2023 (or 0x2024/0x2025 for @vm_cgroups/@throne_cgroups)
+  #   before initial route lookup and picks throne-tun's MTU 1500 / MSS 1448 instead
+  #   of latching tailscale0's MTU 1280 / MSS 1228 and rerouting mid-flight.
   # - Mark Throne/ThroneCore (@throne_cgroups) non-tailnet egress with 0x2025 and
   #   route 0x2025 via main (pref 5200/5201) + masquerade on physical NICs so
   #   proxy tunnels, URL tests, and subscription updates never loop into table 2022
@@ -112,11 +125,12 @@
   systemd.services.throne-tailscale-rules = let
     # Route Windows guest traffic through main before the Tailscale rule at 5270.
     win11WifiRule = "pref 5260 iif virbr-win11 from 192.168.123.0/24 lookup main";
+    bpfPinDir = "/sys/fs/bpf/ts-priority";
   in {
     description = "Policy routing rules for Throne TUN and Tailscale coexistence";
     after = ["network-pre.target"];
     wantedBy = ["multi-user.target"];
-    path = [pkgs.iproute2];
+    path = [pkgs.bpftools pkgs.coreutils pkgs.iproute2];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -134,8 +148,18 @@
       done
       while ip -4 rule del ${win11WifiRule} 2>/dev/null; do :; done
       ip -4 rule add ${win11WifiRule}
+
+      bpftool cgroup detach /sys/fs/cgroup cgroup_inet4_connect pinned ${bpfPinDir}/ts_connect4 2>/dev/null || true
+      bpftool cgroup detach /sys/fs/cgroup cgroup_inet6_connect pinned ${bpfPinDir}/ts_connect6 2>/dev/null || true
+      rm -rf ${bpfPinDir}
+      bpftool prog loadall ${tsPriorityBpf}/ts-priority-bpf.o ${bpfPinDir} pinmaps ${bpfPinDir}
+      bpftool cgroup attach /sys/fs/cgroup cgroup_inet4_connect pinned ${bpfPinDir}/ts_connect4 multi
+      bpftool cgroup attach /sys/fs/cgroup cgroup_inet6_connect pinned ${bpfPinDir}/ts_connect6 multi
     '';
     preStop = ''
+      bpftool cgroup detach /sys/fs/cgroup cgroup_inet4_connect pinned ${bpfPinDir}/ts_connect4 2>/dev/null || true
+      bpftool cgroup detach /sys/fs/cgroup cgroup_inet6_connect pinned ${bpfPinDir}/ts_connect6 2>/dev/null || true
+      rm -rf ${bpfPinDir}
       while ip -4 rule del ${win11WifiRule} 2>/dev/null; do :; done
       for family in -4 -6; do
         for pref in 5200 5201 5202 5204 5205; do
@@ -146,11 +170,11 @@
   };
   systemd.services.vm-cgroup-nft-sync = {
     description = "Sync VM and Throne cgroups into nftables ts-priority sets";
-    after = ["nftables.service"];
+    after = ["nftables.service" "throne-tailscale-rules.service"];
     requires = ["nftables.service"];
     partOf = ["nftables.service"];
     wantedBy = ["multi-user.target"];
-    path = [pkgs.nftables];
+    path = [pkgs.bpftools pkgs.nftables];
     serviceConfig = {
       Type = "simple";
       Restart = "always";
@@ -160,6 +184,12 @@
         "${repoRoot + "/Program Files/Scripts/vm-cgroup-nft-sync.py"}"
         "--extra-set"
         "throne_cgroups=^app-[Tt]hrone(@|-).*\\.(service|scope)$"
+        "--bpf-map"
+        "/sys/fs/bpf/ts-priority/cgroup_marks"
+        "--bpf-set"
+        "vm_cgroups=0x2024"
+        "--bpf-set"
+        "throne_cgroups=0x2025"
       ];
     };
   };

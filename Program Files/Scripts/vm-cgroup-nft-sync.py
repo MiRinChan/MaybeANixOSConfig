@@ -9,6 +9,7 @@ import pwd
 import re
 import select
 import signal
+import struct
 import subprocess
 import sys
 
@@ -167,6 +168,127 @@ def sync_once(cgroup_root, slice_rel, pattern, nft_bin, family, table, set_name,
     return []
 
 
+def parse_bpftool_int(raw):
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        return int(raw, 0)
+    if isinstance(raw, list):
+        data = bytes(int(item, 0) if isinstance(item, str) else int(item) for item in raw)
+        return int.from_bytes(data, "little")
+    raise ValueError(f"Unsupported bpftool map value: {raw!r}")
+
+
+def read_bpf_map(bpftool_bin, bpf_map):
+    result = subprocess.run(
+        [bpftool_bin, "-j", "map", "dump", "pinned", bpf_map],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(result.stdout or "[]")
+    current = {}
+    for entry in payload:
+        formatted = entry.get("formatted")
+        if isinstance(formatted, dict) and "key" in formatted and "value" in formatted:
+            key = parse_bpftool_int(formatted["key"])
+            val = parse_bpftool_int(formatted["value"])
+        else:
+            key = parse_bpftool_int(entry["key"])
+            val = parse_bpftool_int(entry["value"])
+        current[key] = val
+    return current
+
+
+def hex_bytes_args(raw_bytes):
+    return [f"{b:02x}" for b in raw_bytes]
+
+
+def desired_bpf_marks(cgroup_root, results, bpf_sets):
+    desired = {}
+    for set_name, mark in bpf_sets:
+        for rel in results.get(set_name, []):
+            path = os.path.join(cgroup_root, rel)
+            try:
+                cg_id = os.stat(path).st_ino
+            except FileNotFoundError:
+                continue
+            desired[cg_id] = mark
+    return desired
+
+
+def sync_bpf_map(cgroup_root, results, bpf_sets, bpftool_bin, bpf_map, force=False):
+    if not bpf_map or not bpf_sets or not os.path.exists(bpf_map):
+        return {}
+    desired = desired_bpf_marks(cgroup_root, results, bpf_sets)
+    if not force:
+        try:
+            current = read_bpf_map(bpftool_bin, bpf_map)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
+            current = None
+    else:
+        current = None
+
+    if current == desired:
+        return desired
+
+    if current is None:
+        try:
+            current = read_bpf_map(bpftool_bin, bpf_map)
+        except (subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
+            current = {}
+
+    for cg_id, mark in sorted(desired.items()):
+        if current.get(cg_id) == mark:
+            continue
+        key_hex = hex_bytes_args(struct.pack("<Q", cg_id))
+        val_hex = hex_bytes_args(struct.pack("<I", mark))
+        subprocess.run(
+            [
+                bpftool_bin,
+                "map",
+                "update",
+                "pinned",
+                bpf_map,
+                "key",
+                "hex",
+                *key_hex,
+                "value",
+                "hex",
+                *val_hex,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    for cg_id in sorted(set(current) - set(desired)):
+        key_hex = hex_bytes_args(struct.pack("<Q", cg_id))
+        proc = subprocess.run(
+            [bpftool_bin, "map", "delete", "pinned", bpf_map, "key", "hex", *key_hex],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 and "No such file or directory" not in proc.stderr:
+            raise subprocess.CalledProcessError(
+                proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr
+            )
+    return desired
+
+
+def parse_bpf_set(spec):
+    if "=" not in spec:
+        raise argparse.ArgumentTypeError(
+            f"Expected SET_NAME=MARK in --bpf-set, got {spec!r}"
+        )
+    set_name, raw_mark = spec.split("=", 1)
+    if not set_name or not raw_mark:
+        raise argparse.ArgumentTypeError(
+            f"Expected non-empty SET_NAME=MARK in --bpf-set, got {spec!r}"
+        )
+    return set_name, int(raw_mark, 0)
+
+
 def parse_extra_set(spec):
     if "=" not in spec:
         raise argparse.ArgumentTypeError(
@@ -216,6 +338,16 @@ def main():
         help="Additional SET_NAME=REGEX target to sync within the same slice",
     )
     parser.add_argument("--nft", default="nft")
+    parser.add_argument("--bpftool", default="bpftool")
+    parser.add_argument("--bpf-map", default="")
+    parser.add_argument(
+        "--bpf-set",
+        dest="bpf_sets",
+        action="append",
+        default=[],
+        type=parse_bpf_set,
+        help="Sync SET_NAME cgroup inodes with MARK into --bpf-map",
+    )
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -224,13 +356,21 @@ def main():
     targets = [(args.set_name, re.compile(args.pattern)), *args.extra_sets]
 
     if args.once:
-        sync_targets(
+        results = sync_targets(
             args.cgroup_root,
             slice_rel,
             targets,
             args.nft,
             args.family,
             args.table,
+            force=True,
+        )
+        sync_bpf_map(
+            args.cgroup_root,
+            results,
+            args.bpf_sets,
+            args.bpftool,
+            args.bpf_map,
             force=True,
         )
         return
@@ -251,13 +391,21 @@ def main():
     watched_is_slice = False
 
     try:
-        sync_targets(
+        results = sync_targets(
             args.cgroup_root,
             slice_rel,
             targets,
             args.nft,
             args.family,
             args.table,
+            force=True,
+        )
+        sync_bpf_map(
+            args.cgroup_root,
+            results,
+            args.bpf_sets,
+            args.bpftool,
+            args.bpf_map,
             force=True,
         )
         while running:
@@ -285,13 +433,21 @@ def main():
                 if watched_path and not os.path.isdir(watched_path):
                     watched_path = None
             try:
-                sync_targets(
+                results = sync_targets(
                     args.cgroup_root,
                     slice_rel,
                     targets,
                     args.nft,
                     args.family,
                     args.table,
+                    force=False,
+                )
+                sync_bpf_map(
+                    args.cgroup_root,
+                    results,
+                    args.bpf_sets,
+                    args.bpftool,
+                    args.bpf_map,
                     force=False,
                 )
             except subprocess.CalledProcessError as exc:

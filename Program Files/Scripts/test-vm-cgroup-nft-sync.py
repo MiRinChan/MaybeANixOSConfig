@@ -167,6 +167,41 @@ class VmCgroupNftSyncTests(unittest.TestCase):
             )
             self.assertEqual(run_mock.call_count, 2)
 
+    def test_sync_bpf_map_updates_and_deletes_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            slice_rel = "user.slice/app.slice"
+            cg_dir = Path(tmp) / slice_rel / "app-throne@autostart.service"
+            cg_dir.mkdir(parents=True)
+            cg_id = cg_dir.stat().st_ino
+            bpf_map = Path(tmp) / "cgroup_marks"
+            bpf_map.write_text("")
+
+            stale_id = 999999
+            calls = []
+
+            def fake_run(args, **_kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with (
+                mock.patch.object(
+                    SYNC, "read_bpf_map", return_value={stale_id: 0x2024}
+                ),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+            ):
+                result = SYNC.sync_bpf_map(
+                    tmp,
+                    {"throne_cgroups": [f"{slice_rel}/app-throne@autostart.service"]},
+                    [("throne_cgroups", 0x2025)],
+                    "bpftool",
+                    str(bpf_map),
+                )
+
+            self.assertEqual(result, {cg_id: 0x2025})
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0][1:5], ["map", "update", "pinned", str(bpf_map)])
+            self.assertEqual(calls[1][1:5], ["map", "delete", "pinned", str(bpf_map)])
+
 
 if __name__ == "__main__":
     unittest.main()

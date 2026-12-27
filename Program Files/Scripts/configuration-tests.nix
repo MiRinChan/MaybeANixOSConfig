@@ -27,12 +27,16 @@
     wmPkgs.pythonEnv = pkgs.python3;
   };
   loopback = config.systemd.services.tailscale-loopback;
+  rulesSvc = config.systemd.services.throne-tailscale-rules;
 in
   assert builtins.elem "tailscaled.service" loopback.after;
   assert builtins.elem "tailscaled.service" loopback.wantedBy;
   assert builtins.elem "tailscale-priority.service" loopback.before;
   assert builtins.elem "tailscaled-set.service" loopback.before;
   assert !(builtins.elem "multi-user.target" loopback.wantedBy);
+  assert lib.hasInfix "ts-priority-bpf.o" rulesSvc.script;
+  assert lib.hasInfix "cgroup_inet4_connect" rulesSvc.script;
+  assert lib.hasInfix "cgroup_inet6_connect" rulesSvc.script;
     pkgs.runCommand "rins-configuration-tests" {
       nativeBuildInputs = [pkgs.python3];
     } ''
